@@ -11,44 +11,72 @@ const fmtInt = (v) => (v == null ? '—' : Number(v).toLocaleString('zh-CN'));
 const fmtChg = (v) => (v == null ? '—' : (v > 0 ? '+' : '') + Number(v).toLocaleString('zh-CN'));
 const netCls = (net) => (net == null ? 'muted' : net > 0 ? 'up' : net < 0 ? 'down' : 'muted');
 
-/** 结论卡：一屏只有一个信息——今天机构在加空还是减空 */
+/** 结论卡：把空单翻译成主力行为——在 A 股加仓还是减仓？操作大盘还是小盘？ */
 function ConclusionCard({ data }) {
   const t = data?.totals || {};
   const net = t.net ?? 0;            // 前20净持仓（多−空），负=净空
   const netShort = net < 0 ? -net : 0;
-  const chg = t.netChg;              // 较上日（正=净空收窄=减空倾向）
+  const chg = t.netChg;              // 较上日（正=净空收窄=对冲减仓）
+  const byCode = Object.fromEntries((data?.varieties || []).map((v) => [v.code, v]));
+  const bigChg = byCode.IF?.netChg != null && byCode.IH?.netChg != null ? byCode.IF.netChg + byCode.IH.netChg : null;
+  const smallChg = byCode.IC?.netChg != null && byCode.IM?.netChg != null ? byCode.IC.netChg + byCode.IM.netChg : null;
+
+  // ① 主力在 A 股加仓还是减仓（期指空单=股票多头的对冲；对冲减仓→对现货转乐观/回补）
   let verdict, tone, why;
   if (chg == null) {
     verdict = '等明天'; tone = 'muted';
-    why = '今天只有一天快照，明天起自动给出「加空/减空」结论';
+    why = '今天只有一天快照，明天起自动给出「加仓/减仓」结论';
   } else if (chg >= 1000) {
-    verdict = '空头减仓'; tone = 'up';
-    why = `前 20 大会员净空 ${fmtInt(netShort)} 手，较昨日收窄 ${fmtInt(chg)} 手——空头在撤退`;
+    verdict = '主力回补 A 股'; tone = 'up';
+    why = `空头对冲明显减仓：前 20 净空 ${fmtInt(netShort)} 手，较昨日收窄 ${fmtInt(chg)} 手——机构对现货态度转乐观`;
   } else if (chg > 0) {
-    verdict = '空头小幅减仓'; tone = 'up';
-    why = `前 20 大会员净空 ${fmtInt(netShort)} 手，较昨日收窄 ${fmtInt(chg)} 手——空头边际走弱`;
+    verdict = '主力小幅回补'; tone = 'up';
+    why = `前 20 净空 ${fmtInt(netShort)} 手，较昨日收窄 ${fmtInt(chg)} 手——对冲盘边际松动`;
   } else if (chg > -1000) {
-    verdict = '空头小幅加仓'; tone = 'down';
-    why = `前 20 大会员净空 ${fmtInt(netShort)} 手，较昨日扩大 ${fmtInt(-chg)} 手——空头边际走强`;
+    verdict = '主力小幅减仓'; tone = 'down';
+    why = `前 20 净空 ${fmtInt(netShort)} 手，较昨日扩大 ${fmtInt(-chg)} 手——对冲盘边际加重`;
   } else {
-    verdict = '空头加仓'; tone = 'down';
-    why = `前 20 大会员净空 ${fmtInt(netShort)} 手，较昨日扩大 ${fmtInt(-chg)} 手——空头在加码`;
+    verdict = '主力减仓 A 股'; tone = 'down';
+    why = `空头对冲明显加仓：前 20 净空 ${fmtInt(netShort)} 手，较昨日扩大 ${fmtInt(-chg)} 手——机构对现货转向谨慎`;
+  }
+  // ② 大盘还是小盘（IF/IH=大盘，IC/IM=小盘；净空变化的方向分化）
+  let style = null;
+  if (bigChg != null && smallChg != null) {
+    const diff = smallChg - bigChg;
+    if (Math.abs(diff) < 1000) {
+      style = { v: '大小盘同步', why: `大盘（IF/IH）${fmtChg(bigChg)} 手 vs 小盘（IC/IM）${fmtChg(smallChg)} 手，未形成分化` };
+    } else if (diff > 0) {
+      style = chg >= 0
+        ? { v: '回补集中在小盘', why: `小盘（IC/IM）净空收窄 ${fmtInt(smallChg)} 手，大盘（IF/IH）仅 ${fmtInt(bigChg)} 手——中小盘风险偏好回升更强` }
+        : { v: '撤离集中在大盘', why: `大盘（IF/IH）净空扩大 ${fmtInt(-bigChg)} 手，小盘（IC/IM）仅 ${fmtInt(-smallChg)} 手——大盘对冲更重` };
+    } else {
+      style = chg >= 0
+        ? { v: '回补集中在大盘', why: `大盘（IF/IH）净空收窄 ${fmtInt(bigChg)} 手，小盘（IC/IM）仅 ${fmtInt(smallChg)} 手——权重股方向更受青睐` }
+        : { v: '撤离集中在小盘', why: `小盘（IC/IM）净空扩大 ${fmtInt(-smallChg)} 手，大盘（IF/IH）仅 ${fmtInt(-bigChg)} 手——小盘对冲更重` };
+    }
   }
   const citic = data?.citic;
   const citicTxt = citic
-    ? `中信期货（最大空头席位）：今日${citic.netChg > 0 ? '加空' : '减空'} ${fmtInt(Math.abs(citic.netChg))} 手，净空 ${fmtInt(citic.netShort)} 手`
+    ? `中信期货（最大空头席位）今日${citic.netChg > 0 ? '加空' : '减空'} ${fmtInt(Math.abs(citic.netChg))} 手，净空 ${fmtInt(citic.netShort)} 手`
     : '';
   return (
     <div className="panel" style={{ marginBottom: 10, textAlign: 'center', padding: '18px 14px', borderColor: tone === 'up' ? 'var(--up)' : tone === 'down' ? 'var(--down)' : 'var(--border)' }}>
       <div className="muted" style={{ fontSize: 12, marginBottom: 4 }}>今天机构在（前 20 大期货公司席位合计）</div>
       <div style={{ fontSize: 38, fontWeight: 800, lineHeight: 1.1 }} className={tone}>{verdict}</div>
       <div style={{ fontSize: 13, color: 'var(--text)', marginTop: 8 }}>{why}</div>
-      {citicTxt && <div style={{ fontSize: 12, color: 'var(--muted)', marginTop: 6 }}>{citicTxt}</div>}
+      {style && (
+        <div style={{ marginTop: 10, paddingTop: 10, borderTop: '1px dashed var(--border)' }}>
+          <div style={{ fontSize: 20, fontWeight: 800 }} className={tone}>{style.v}</div>
+          <div style={{ fontSize: 12, color: 'var(--muted)', marginTop: 4 }}>{style.why}</div>
+        </div>
+      )}
+      {citicTxt && <div style={{ fontSize: 12, color: 'var(--muted)', marginTop: 8 }}>{citicTxt}</div>}
     </div>
   );
 }
 
-/** 四品种箭头行：每个品种一句话 */
+/** 四品种箭头行：每个品种一句话（IF/IH=大盘，IC/IM=小盘） */
+const VARIETY_GROUP = { IF: '大盘', IH: '大盘', IC: '小盘', IM: '小盘' };
 function VarietyArrows({ varieties }) {
   return (
     <div className="cards" style={{ marginBottom: 10 }}>
@@ -60,7 +88,7 @@ function VarietyArrows({ varieties }) {
         const tone = chg == null ? 'muted' : down ? 'down' : 'up';
         return (
           <div className="card" key={v.code} style={{ textAlign: 'center' }}>
-            <div className="k">{v.code} · {VARIETY_NAMES[v.code] || v.name}</div>
+            <div className="k">{v.code} · {VARIETY_NAMES[v.code] || v.name} <em style={{ fontStyle: 'normal', fontSize: 10, color: 'var(--accent)' }}>{VARIETY_GROUP[v.code]}</em></div>
             <div style={{ fontSize: 24, fontWeight: 800, margin: '2px 0' }} className={tone}>{arrow} {label}</div>
             <div className="note">净空 {fmtInt(v.netShort)} 手{chg != null && <> · 较上日 <span className={netCls(chg)}>{fmtChg(chg)}</span></>}</div>
           </div>
@@ -231,6 +259,7 @@ function Details({ data, date, setDate, dates, load, loading }) {
           </div>
           <div className="hint" style={{ marginTop: 4 }}>
             {data?.note} 净持仓 = 多单 − 空单（红=净多，绿=净空）；席位为客户混合持仓（对冲+投机），属性分类人工整理仅供参考。
+            <br />解读局限（重要）：空单减少通常解读为「对冲需求下降、机构对现货转乐观」，但也可能源于「股票现货已卖出、不再需要对冲」——两种情况现货行为相反，需结合当日现货涨跌、成交额、涨停/跌停家数交叉验证（后续版本接入）。
           </div>
         </>
       )}
