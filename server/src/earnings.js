@@ -31,17 +31,49 @@ const UA = { 'User-Agent': 'kanpan earnings-calendar research' };
 
 // fye = 财年结束月日（MMDD）。财季末由它往前推 0/3/6/9 个月得到。
 // chain = 产业链定位，aShare = 对 A 股的映射方向（盘前真正要看的东西）
-const COMPANIES = [
-  { ticker: 'NVDA', cik: '0001045810', name: '英伟达', fye: '0131', chain: 'AI 算力芯片', aShare: '算力/光模块/PCB/液冷/电源', weight: 3 },
-  { ticker: 'AAPL', cik: '0000320193', name: '苹果', fye: '0926', chain: '消费电子', aShare: '苹果链/消费电子/组装', weight: 3 },
-  { ticker: 'AMZN', cik: '0001018724', name: '亚马逊', fye: '1231', chain: '云计算/电商', aShare: '跨境电商/物流/AWS链', weight: 3 },
-  { ticker: 'AMD', cik: '0000002488', name: 'AMD', fye: '1226', chain: '半导体设计', aShare: '半导体设计/信创', weight: 2 },
-  { ticker: 'AVGO', cik: '0001730168', name: '博通', fye: '1101', chain: '网络芯片/ASIC', aShare: '网络芯片/ASIC/光模块', weight: 2 },
-  { ticker: 'INTC', cik: '0000050863', name: '英特尔', fye: '1227', chain: 'CPU/代工', aShare: '半导体设备/材料', weight: 2 },
-  { ticker: 'MSFT', cik: '0000789019', name: '微软', fye: '0630', chain: '云计算/软件', aShare: '云计算/软件/SaaS', weight: 1 },
-  { ticker: 'GOOGL', cik: '0001652044', name: '谷歌', fye: '1231', chain: '广告/AI', aShare: '广告/AI应用/光模块', weight: 1 },
-  { ticker: 'META', cik: '0001326801', name: 'Meta', fye: '1231', chain: '社交广告/ARVR', aShare: 'ARVR/广告', weight: 1 },
-  { ticker: 'TSLA', cik: '0001318605', name: '特斯拉', fye: '1231', chain: '新能源车', aShare: '新能源车/一体化压铸', weight: 1 },
+// watch = 盯点：市场判读这份财报的几个数（免费源无一致预期，用人工盯点替代）
+// beat/miss = 双路径影响：超预期/不及预期分别怎样看 A 股映射方向
+export const COMPANIES = [
+  { ticker: 'NVDA', cik: '0001045810', name: '英伟达', fye: '0131', chain: 'AI 算力芯片', aShare: '算力/光模块/PCB/液冷/电源', weight: 3,
+    watch: '数据中心收入增速、毛利率、下季指引',
+    beat: '算力/光模块/PCB/液冷集体高开，AI 链情绪点燃',
+    miss: '算力链竞价承压，光模块/PCB 防高开低走' },
+  { ticker: 'AAPL', cik: '0000320193', name: '苹果', fye: '0926', chain: '消费电子', aShare: '苹果链/消费电子/组装', weight: 3,
+    watch: '大中华区收入、iPhone 销量、毛利率指引',
+    beat: '苹果链/消费电子走强，组装零部件受益',
+    miss: '消费电子承压，果链当日回避追高' },
+  { ticker: 'AMZN', cik: '0001018724', name: '亚马逊', fye: '1231', chain: '云计算/电商', aShare: '跨境电商/物流/AWS链', weight: 3,
+    watch: 'AWS 增速、经营利润率、资本开支指引',
+    beat: '云计算/跨境电商情绪回暖',
+    miss: '跨境物流/AWS 链承压' },
+  { ticker: 'AMD', cik: '0000002488', name: 'AMD', fye: '1226', chain: '半导体设计', aShare: '半导体设计/信创', weight: 2,
+    watch: '数据中心收入、MI 系列订单、毛利率',
+    beat: '半导体设计/信创跟涨',
+    miss: '国产算力链情绪受挫' },
+  { ticker: 'AVGO', cik: '0001730168', name: '博通', fye: '1101', chain: '网络芯片/ASIC', aShare: '网络芯片/ASIC/光模块', weight: 2,
+    watch: 'AI ASIC 订单、网络收入、下季指引',
+    beat: 'ASIC/光模块产业链走强',
+    miss: '光模块/网络设备承压' },
+  { ticker: 'INTC', cik: '0000050863', name: '英特尔', fye: '1227', chain: 'CPU/代工', aShare: '半导体设备/材料', weight: 2,
+    watch: '代工亏损收窄、PC 需求、产能计划',
+    beat: '半导体设备/材料情绪修复',
+    miss: '权重低影响有限，观望为主' },
+  { ticker: 'MSFT', cik: '0000789019', name: '微软', fye: '0630', chain: '云计算/软件', aShare: '云计算/软件/SaaS', weight: 1,
+    watch: 'Azure 增速、AI 贡献、资本开支',
+    beat: '软件/SaaS/云计算走强',
+    miss: 'A 股软件板块情绪偏空' },
+  { ticker: 'GOOGL', cik: '0001652044', name: '谷歌', fye: '1231', chain: '广告/AI', aShare: '广告/AI应用/光模块', weight: 1,
+    watch: '云收入、AI Capex、广告增速',
+    beat: 'AI 应用/光模块受益',
+    miss: 'AI 应用端情绪回落' },
+  { ticker: 'META', cik: '0001326801', name: 'Meta', fye: '1231', chain: '社交广告/ARVR', aShare: 'ARVR/广告', weight: 1,
+    watch: '广告收入、Reels、AI 投入回报',
+    beat: 'ARVR/广告链小幅受益',
+    miss: '偏主题影响，权重低' },
+  { ticker: 'TSLA', cik: '0001318605', name: '特斯拉', fye: '1231', chain: '新能源车', aShare: '新能源车/一体化压铸', weight: 1,
+    watch: '交付量、毛利率、FSD/机器人进展',
+    beat: '新能源车/一体化压铸走强',
+    miss: '特斯拉链承压，压铸回避' },
 ];
 
 const pad = (n) => String(n).padStart(2, '0');
@@ -212,6 +244,9 @@ export async function buildEarningsCalendar(days = 45) {
       company: c.name,
       chain: c.chain,
       aShare: c.aShare,
+      watch: c.watch,
+      beat: c.beat,
+      miss: c.miss,
       weight: c.weight,
       importance: c.weight >= 3 ? 3 : c.weight === 2 ? 2 : 1,
       kind: 'earnings',
@@ -231,11 +266,58 @@ export async function buildEarningsCalendar(days = 45) {
 
   return {
     events,
-    note: '日期由 SEC EDGAR 历史发财报日（8-K Item 2.02 申报日）按财季间隔中位数外推得到，是推算窗口不是官方确认日，可能偏差 1-3 天；美股财报多在美东盘前/盘后公布。',
+    note: '日期由 SEC EDGAR 历史发财报日（8-K Item 2.02 申报日）按财季间隔中位数外推得到，是推算窗口不是官方确认日，可能偏差 1-3 天；美股财报多在美东盘前/盘后公布。「是否超预期」不做判定：一致预期（市场预期 EPS）没有免费数据源（同宏观日历，调研 14 个全部不可用），改用人工维护的「盯点 + 双路径影响」——盯点名是市场判读这份财报的几个数，超预期/不及预期分别怎样看 A 股。',
     source: 'SEC EDGAR submissions API（官方免费，无需 key）',
     unavailable: [
       '台积电 TSM：外国私人发行人提交的 6-K 的 items 字段为空数组，无法识别哪份是财报',
       '三星电子 / SK 海力士：不向 SEC 提交文件，需韩国 DART API key',
     ],
   };
+}
+
+// ================= 港股主流公司财报披露窗口（推算口径） =================
+// 港交所「业绩公布时间表」官方接口不可达（404），东财/富途/AAStocks 均无免费结构化源
+// （2026-11-06 逐一实测）。按各公司多年披露规律给出窗口（约 ±5 天），只作半年事件线上的
+// 锚点，精确日期以公司公告为准——与 C4 宏观、C5 美股财报同属「官方规律推算」口径。
+const HK_COMPANIES = [
+  { code: '00700', name: '腾讯控股', interim: ['08-13', '08-20'], annual: ['03-18', '03-25'] },
+  { code: '09988', name: '阿里巴巴-W', quarter: [['02-10', '02-20'], ['05-10', '05-20']], hkNote: '美股财年（3月末止）· 季度披露' },
+  { code: '03690', name: '美团-W', interim: ['08-20', '08-30'], annual: ['03-18', '03-28'] },
+  { code: '01810', name: '小米集团-W', interim: ['08-13', '08-20'], annual: ['03-14', '03-21'] },
+  { code: '01211', name: '比亚迪股份', interim: ['08-20', '08-30'], annual: ['03-20', '03-30'] },
+  { code: '00883', name: '中国海洋石油', interim: ['08-20', '08-30'], annual: ['03-20', '03-28'] },
+  { code: '09618', name: '京东集团-SW', interim: ['08-08', '08-16'], annual: ['03-01', '03-10'] },
+  { code: '09999', name: '网易-S', interim: ['08-22', '08-30'], annual: ['02-20', '02-28'] },
+  { code: '00005', name: '汇丰控股', interim: ['07-25', '08-02'], annual: ['02-18', '02-26'] },
+  { code: '01398', name: '工商银行', interim: ['08-25', '08-31'], annual: ['03-24', '03-31'] },
+  { code: '01024', name: '快手-W', interim: ['08-18', '08-26'], annual: ['03-18', '03-26'] },
+  { code: '00941', name: '中国移动', interim: ['08-14', '08-22'], annual: ['03-16', '03-24'] },
+];
+
+export function getHKEarningsCalendar(days = 180) {
+  const bjToday = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai' }).format(new Date());
+  const t0 = new Date(bjToday + 'T00:00:00+08:00').getTime();
+  const tEnd = t0 + days * 86400000;
+  const out = [];
+  for (const c of HK_COMPANIES) {
+    const windows = [];
+    if (c.interim) windows.push({ range: c.interim, label: '中期业绩' });
+    if (c.annual) windows.push({ range: c.annual, label: '全年业绩' });
+    for (const q of c.quarter || []) windows.push({ range: q, label: '季报' });
+    for (const w of windows) {
+      for (const yy of [new Date().getFullYear(), new Date().getFullYear() + 1]) {
+        const start = new Date(yy + '-' + w.range[0] + 'T00:00:00+08:00').getTime();
+        const end = new Date(yy + '-' + w.range[1] + 'T23:59:59+08:00').getTime();
+        if (end < t0 - 7 * 86400000 || start > tEnd) continue; // 2026-11-12：刚结束一周内的窗口也保留
+        out.push({
+          date: yy + '-' + w.range[0], dateEnd: yy + '-' + w.range[1],
+          kind: 'hkEarnings', company: c.name, code: c.code, label: w.label,
+          importance: 2, daysAhead: Math.round((start - t0) / 86400000),
+          note: (c.hkNote ? c.hkNote + ' · ' : '') + '推算窗口 ±5 天，精确日期以公司公告为准',
+        });
+        break; // 同一窗口只取未来最近的一年
+      }
+    }
+  }
+  return out.sort((a, b) => a.date.localeCompare(b.date));
 }

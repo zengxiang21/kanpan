@@ -557,7 +557,7 @@ export default function KnowledgePage() {
               </div>
             ))}
           </div>
-          <div className="hint">语录为流传版本整理，出处归属仅供参考；真正的"心法"是自己的交易日志——用交易日志页每天记录对错，三个月后你自己的心法比任何语录都值钱。</div>
+          <div className="hint">语录为流传版本整理，出处归属仅供参考；真正的"心法"是自己的交易日志——每天自己记录对错，三个月后你自己的心法比任何语录都值钱。</div>
         </div>
       )}
 

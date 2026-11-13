@@ -87,6 +87,8 @@ console.log('[4] margin.js / treasury.js 实现要点');
   ok(margin.includes('RPTA_RZRQ_LSHJ'), '用东财两融汇总报表');
   ok(margin.includes('RPTA_WEB_RZRQ_GGMX'), '用东财两融个股明细报表');
   ok(margin.includes('repayRatio'), '个股行含偿还比字段');
+  ok(margin.includes('riskLevel'), '个股行含 riskLevel（非交易时段用偿还比推导，不全场显示低）');
+  ok(!margin.includes('dropToLine'), '已移除错误的距平仓线估算（取决于账户保证金比例，免费数据不可得）');
   ok(/for \(let back = 0; back < 5; back\+\+\)/.test(margin), '有 T+1 日期回退（最多 5 天）');
   ok(/HIGH_LEVERAGE_PCT = 5/.test(margin), '高杠杆阈值 5%');
   ok(/MARGIN_CALL_RATIO = 130/.test(margin), '平仓线经验值 130');
@@ -100,6 +102,41 @@ console.log('[4] margin.js / treasury.js 实现要点');
   ok(tsy.includes('pct1y') && tsy.includes('pct3y') && tsy.includes('pct10y'), '输出多周期百分位（1Y/3Y/10Y）');
   ok(tsy.includes('pctAll'), '也有全历史百分位');
   ok(tsy.includes('spread'), '计算期限利差');
+  ok(tsy.includes('pctTrend') && tsy.includes('slice(-5000)'), '美债10Y 输出每日百分位走势（近20年，参照全历史）');
+  ok(tsy.includes('DEXCHUS') && tsy.includes('VIXCLS') && tsy.includes('DTWEXBGS'), '覆盖汇率/VIX/美元指数');
+  ok(tsy.includes('globals'), '输出全球流动性锚 globals');
+  ok(margin.includes('RZMRE') && margin.includes('buyYi'), '两融汇总 surfaced 融资买入额');
+  ok(margin.includes('RZRQYE') && margin.includes('shortBalYi'), 'surfaced 两融总额与融券余额');
+  ok(margin.includes('RZJME5D') && margin.includes('netBuy5dYi'), 'surfaced 多日累计净买入');
+  ok(margin.includes('buyTrend'), '输出融资买入额趋势（画图用）');
+  ok(margin.includes('drawdownPct') && margin.includes('peakDate'), '输出区间顶与距顶回撤');
+  ok(margin.includes('fetchLongHistory') && margin.includes('computeExtremes'), '拉全量历史算极值');
+  ok(margin.includes('ratioPosition') && margin.includes('distToTop') && margin.includes('distToBottom'), '输出历史区间位置与距顶/距底距离');
+  ok(margin.includes('ratioPctTrend') && margin.includes('pctOfSorted'), '输出每个交易日的历史百分位序列');
+  ok(/>= '2015'/.test(margin), '极值窗口从 2015 起算（剔除业务起步期）');
+  const guide = fs.readFileSync(path.join(ROOT, 'web/src/components/LiquidityGuide.jsx'), 'utf8');
+  ok(guide.includes('HISTORY_ROWS') && guide.includes('BOTTOM_SIGNALS'), '知识库含历史行情参考与底部判据');
+  ok(guide.includes('2019-02-01') && guide.includes('2024-09-23'), '历史时点为实测数据（2019底/2024政策底）');
+  ok(guide.includes('LiquidityGuide'), '组件可被页面引用');
+  ok(guide.includes('GLOSSARY') && guide.includes('名词解释'), '知识库含名词解释');
+  const page = fs.readFileSync(path.join(ROOT, 'web/src/components/LiquidityPage.jsx'), 'utf8');
+  ok(page.includes('流动性总览') && page.includes('liquidityScore'), '页面有总览评分卡');
+  ok(page.includes('LiquidityGuide'), '页面挂载知识库');
+  ok(page.includes('PctTrendChart'), '前端有每日百分位走势图');
+  ok(page.includes('RISK_LABEL') && page.includes('RISK_ORDER'), '前端有压力徽章与危险度排序');
+  ok(page.includes('globalVerdict'), '全球锚有一句话结论函数');
+  ok(!/<th>近3年<\/th>/.test(page), '美债表已瘦身（去掉近3年/全历史列）');
+  ok(!page.includes('期限利差 10Y − 2Y</h3>'), '期限利差不再占用嵌套面板（改内联）');
+  ok(page.includes('liquidityScore') && page.includes('流动性环境分'), '总览是透明计分的评分卡');
+  ok(page.includes('buyVs20dPct'), '总览量能用 T+1 融资买入额回退（非交易时段不白板）');
+  ok(margin.includes('buy20dYi'), '服务端输出 20 日融资买入额均值');
+  ok(page.includes('kpi-strip') && page.includes('核心指标一览'), '页面有 KPI 摘要带');
+  ok(page.includes('LeverageBullet') && page.includes('AXIS_MAX'), '距极值用子弹图（分区+量程+极值引用）');
+  // 面板顺序：决策类前置（KPI→评分→极值→爆仓），背景类后移
+  const seq = ['核心指标 KPI 带', '流动性总览', '距历史极值', '爆仓风险', '市场量能', '两融余额', '全球流动性锚'];
+  let lastIdx = -1; let orderOk = true;
+  for (const name of seq) { const i = page.indexOf('/* ============ ' + name); if (i < 0 || i < lastIdx) orderOk = false; else lastIdx = i; }
+  ok(orderOk, '面板顺序符合信息层级（决策前置）');
   ok(tsy.includes("v === '.'"), '跳过 FRED 的缺失值标记');
 }
 
@@ -120,6 +157,26 @@ console.log('[6] 线上接口（需服务在跑）');
     ok(m.pctAll != null && m.samples > 100, '百分位 ' + m.pctAll + '% 基于 ' + m.samples + ' 日');
     ok(m.chg5d != null && m.negStreak >= 0, '5日变化 ' + m.chg5d + '% 连续净流出 ' + m.negStreak + ' 日');
     ok(Array.isArray(m.trend) && m.trend.length > 10, '趋势 ' + m.trend.length + ' 点');
+    ok(m.buyYi > 0, '融资买入额 ' + m.buyYi + ' 亿（5日累计 ' + m.buy5dYi + '）');
+    ok(m.totalYi > 0 && m.shortBalYi > 0, '两融总额 ' + m.totalYi + ' 亿 · 融券 ' + m.shortBalYi + ' 亿（占 ' + m.shortBalPct + '%）');
+    ok(m.netBuy3dYi != null && m.netBuy5dYi != null && m.netBuy10dYi != null, '多日净买入 3日' + m.netBuy3dYi + ' / 5日' + m.netBuy5dYi + ' / 10日' + m.netBuy10dYi + ' 亿');
+    ok(Array.isArray(m.buyTrend) && m.buyTrend.length > 10, '融资买入额趋势 ' + m.buyTrend.length + ' 点');
+    ok(m.buy20dYi > 0 && m.buyVs20dPct != null, '买入额 ' + m.buyYi + ' 亿 vs 20 日均 ' + m.buy20dYi + ' 亿（' + (m.buyVs20dPct > 0 ? '+' : '') + m.buyVs20dPct + '%）');
+    ok(m.peakYi > 0 && m.peakDate, '区间顶 ' + m.peakDate + ' ' + m.peakYi + ' 亿');
+    ok(m.drawdownPct != null && m.drawdownPct <= 0, '距顶回撤 ' + m.drawdownPct + '%');
+    const ex = m.extremes;
+    ok(ex && ex.samples > 2000, '极值样本 ' + (ex && ex.samples) + ' 日（2015 至今全量）');
+    ok(ex && ex.balanceMax.yi > ex.balanceMin.yi, '余额顶 ' + (ex && ex.balanceMax.yi) + '亿(' + (ex && ex.balanceMax.date) + ') > 底 ' + (ex && ex.balanceMin.yi) + '亿(' + (ex && ex.balanceMin.date) + ')');
+    ok(ex && ex.ratioMax.value > ex.ratioMin.value, '水位顶 ' + (ex && ex.ratioMax.value) + '%(' + (ex && ex.ratioMax.date) + ') > 底 ' + (ex && ex.ratioMin.value) + '%(' + (ex && ex.ratioMin.date) + ')');
+    ok(ex && ex.ratioPosition >= 0 && ex.ratioPosition <= 100, '当前位置 ' + (ex && ex.ratioPosition) + '%');
+    ok(ex && ex.distToTop.pp > 0 && ex.distToBottom.pp > 0, '距顶 ' + (ex && ex.distToTop.pp) + 'pp / 距底 ' + (ex && ex.distToBottom.pp) + 'pp');
+    ok(ex && Array.isArray(ex.ratioPctTrend) && ex.ratioPctTrend.length > 1000, '每日百分位序列 ' + (ex && ex.ratioPctTrend.length) + ' 点（全历史）');
+    const pt = ex && ex.ratioPctTrend || [];
+    const pt2015 = pt.find(function(p){ return p[0] === '2015-07-03'; });
+    const pt2019 = pt.find(function(p){ return p[0] === '2019-02-01'; });
+    ok(pt2015 && pt2015[1] >= 99, '2015-07-03 泡沫顶百分位 ' + (pt2015 && pt2015[1]) + '%（应≈100）');
+    ok(pt2019 && pt2019[1] <= 2, '2019-02-01 历史底百分位 ' + (pt2019 && pt2019[1]) + '%（应≈0）');
+    ok(pt.length && pt[pt.length - 1][0] === m.date, '序列最后一天与汇总日期一致 ' + (pt[pt.length - 1] && pt[pt.length - 1][0]));
   } catch (e) { ok(false, 'margin 接口: ' + e.message); }
 
   try {
@@ -133,6 +190,10 @@ console.log('[6] 线上接口（需服务在跑）');
     ok(/^\d{4}-\d{2}-\d{2}$/.test(l.marginDate || ''), 'marginDate 已规范化为 ' + l.marginDate);
     const h = (l.heavyStocks || [])[0];
     ok(h && h.repayRatio != null, '首只 ' + (h && h.name) + ' 偿还比 ' + (h && h.repayRatio));
+    const RISK = ['critical', 'high', 'mid', 'watch', 'low'];
+    ok(h && RISK.includes(h.riskLevel), '首只风险等级 ' + (h && h.riskLevel));
+    const highCount = (l.heavyStocks || []).filter(function(x){ return x.riskLevel === 'high' || x.riskLevel === 'critical'; }).length;
+    ok(highCount >= 0 && (l.heavyStocks || []).every(function (x) { if (x.pct == null) return true; if (x.riskLevel === 'critical') return x.pct <= -7; if (x.riskLevel === 'high') return x.pct <= -3; return true; }), '高危（高/危险）个股 ' + highCount + ' 只——收盘后也有偿还比信号可依');
   } catch (e) { ok(false, 'liquidation 接口: ' + e.message); }
 
   try {
@@ -143,6 +204,15 @@ console.log('[6] 线上接口（需服务在跑）');
     ok(y10 && Array.isArray(y10.trend) && y10.trend.length > 10, '趋势 ' + (y10 && y10.trend && y10.trend.length) + ' 点');
     ok(t.spread && typeof t.spread.value === 'number', '期限利差 ' + (t.spread && t.spread.value) + ' ' + (t.spread && t.spread.label));
     ok((t.rows || []).length >= 3, '覆盖 ' + (t.rows || []).length + ' 个期限');
+    ok(t.pctTrend && t.pctTrend.points.length > 4000, '每日百分位序列 ' + (t.pctTrend && t.pctTrend.points.length) + ' 点（' + (t.pctTrend && t.pctTrend.windowStart) + ' ~ ' + (t.pctTrend && t.pctTrend.windowEnd) + '）');
+    ok(t.pctTrend && t.pctTrend.refSamples > 15000, '参照全历史 ' + (t.pctTrend && t.pctTrend.refSamples) + ' 日（起于 ' + (t.pctTrend && t.pctTrend.refStart) + '）');
+    const covid = (t.pctTrend && t.pctTrend.points || []).find(function(p){ return p[0] === '2020-08-06'; });
+    ok(covid && covid[1] <= 1, '2020-08 零利率时代百分位 ' + (covid && covid[1]) + '%（应≈0）');
+    ok(Array.isArray(t.globals), 'globals 是数组（FRED 单源失败时为空不报错）');
+    const vix = (t.globals || []).find((g) => g.id === 'VIXCLS');
+    const fx = (t.globals || []).find((g) => g.id === 'DEXCHUS');
+    if (vix) ok(vix.value > 0 && vix.change != null, 'VIX ' + vix.value + '（日变动 ' + vix.change + '）');
+    if (fx) ok(fx.value > 0, 'USDCNY ' + fx.value);
   } catch (e) { ok(false, 'treasury 接口: ' + e.message); }
 
   try {

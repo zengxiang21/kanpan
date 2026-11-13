@@ -65,7 +65,7 @@ console.log('\n[3] 场景 A：龙头一字板 → 买不进');
   truthy(a.action.includes('买不进'), '动作=买不进');
 }
 
-console.log('\n[4] 场景 B：一字板 → 同板块套利候选');
+console.log('\n[4] 场景 B：一字防坑 → 跟随强票按强度排序');
 {
   const s = mkState({ zt: [zt('001', 'KA', 4, 'X', 3e8), zt('002', 'KB', 1, 'X', 5e7), zt('003', 'KC', 2, 'X', 8e7)], zb: [], prevZt: [] });
   const rows = [
@@ -77,9 +77,59 @@ console.log('\n[4] 场景 B：一字板 → 同板块套利候选');
   const b = pb.scenes.find((x) => x.key === 'arb');
   truthy(!!b, '有场景 B');
   if (b) {
-    truthy(b.stocks.length >= 1, '给出套利候选');
-    truthy(b.detail.includes('一字'), 'detail 说明一字板买不进');
+    truthy(b.follows.length === 2, '2 只可买跟随（一字本身排除）');
+    eq(b.follows[0].name, 'KC', '2板+高开4% 强度第一');
+    eq(b.follows[1].name, 'KB', '首板+高开3% 次之');
+    truthy(b.follows.every((f) => f.reasons.length > 0), '每只带选票理由');
+    truthy(b.best && b.best.code === '003', 'best=最强跟随');
     truthy(b.stocks.every((x) => x.code !== '001'), '候选不含一字板本身');
+    truthy(b.detail.includes('一字') && b.detail.includes('跟随'), 'detail 讲清一字防坑打法');
+    eq(b.level, 'go', '有干净跟随 → go');
+    truthy(b.steps.some((st) => st.do.includes('弱一字')), '步骤含弱一字防坑');
+  }
+}
+
+console.log('\n[4b] 防坑排雷：炸板基因/尾盘烂板/低开退潮 全部排除');
+{
+  const s = mkState({
+    zt: [zt('001', 'KA', 4, 'X', 3e8), zt('002', 'KB', 1, 'X', 5e7)],
+    zb: [{ code: '004', name: 'KE', industry: 'X' }],
+    prevZt: [zt('005', 'KF', 1, 'X', 5e7, 1e10, '14:30:00')],
+  });
+  const rows = [
+    { code: '001', name: 'KA', gap: 9.5, lianban: 4, direction: 'X' },
+    { code: '002', name: 'KB', gap: 3, lianban: 1, direction: 'X' },
+    { code: '004', name: 'KE', gap: 2, lianban: 1, direction: 'X' },   // 昨日炸板
+    { code: '005', name: 'KF', gap: 2, lianban: 1, direction: 'X' },   // 昨日尾盘板
+    { code: '006', name: 'KD', gap: -2, lianban: 1, direction: 'X' },  // 低开退潮
+  ];
+  const pb = buildPlaybook(s, auction(rows, [{ direction: 'X', count: 5, strength: 220, avgGap: 4.5, top: 'KA' }]));
+  const b = pb.scenes.find((x) => x.key === 'arb');
+  truthy(!!b, '有场景 B');
+  if (b) {
+    eq(b.follows.length, 1, '只剩 1 只干净跟随');
+    eq(b.follows[0].name, 'KB', '干净票入选');
+    truthy(b.traps.some((t) => t.includes('KE')), '炸板基因被排除并公示');
+    truthy(b.traps.some((t) => t.includes('KF')), '尾盘烂板被排除并公示');
+    truthy(b.traps.some((t) => t.includes('KD')), '低开退潮被排除并公示');
+  }
+}
+
+console.log('\n[4c] 一字方向无干净跟随 → warn 且建议不交易');
+{
+  const s = mkState({ zt: [zt('001', 'KA', 4, 'X', 3e8)], zb: [], prevZt: [] });
+  const rows = [
+    { code: '001', name: 'KA', gap: 9.5, lianban: 4, direction: 'X' },
+    { code: '006', name: 'KD', gap: -3, lianban: 1, direction: 'X' },
+  ];
+  const pb = buildPlaybook(s, auction(rows, [{ direction: 'X', count: 5, strength: 220, avgGap: 4.5, top: 'KA' }]));
+  const b = pb.scenes.find((x) => x.key === 'arb');
+  truthy(!!b, '有场景 B');
+  if (b) {
+    eq(b.level, 'warn', '无干净跟随 → warn');
+    eq(b.follows.length, 0, '无跟随');
+    truthy(b.params.buy === '不买入', '明确不买入');
+    truthy(b.detail.includes('空仓看戏'), '允许不交易');
   }
 }
 

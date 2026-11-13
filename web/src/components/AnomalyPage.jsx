@@ -17,8 +17,19 @@ function fmtInterval(ms) {
 
 // 实时表：数据来自服务端 /api/anomaly/today（全市场帧对比 + 落盘）
 function LiveTable({ events, onOpenStock }) {
+  const [typeFilter, setTypeFilter] = useState('all');
+  const types = [...new Set(events.map((e) => e.type))];
+  const rows = typeFilter === 'all' ? events : events.filter((e) => e.type === typeFilter);
   return (
-    <table className="tbl">
+    <>
+      <div className="toolbar" style={{ marginBottom: 8, flexWrap: 'wrap', gap: 6 }}>
+        <button className={`mini ${typeFilter === 'all' ? 'active-mini' : ''}`} onClick={() => setTypeFilter('all')}>全部 {events.length}</button>
+        {types.map((t) => (
+          <button key={t} className={`mini ${typeFilter === t ? 'active-mini' : ''}`} onClick={() => setTypeFilter(t)}>{t} {events.filter((e) => e.type === t).length}</button>
+        ))}
+        <span className="hint">按类型筛选 · 强异动（变化≥3%）会自动推送浏览器通知</span>
+      </div>
+      <table className="tbl">
       <thead>
         <tr><th>时间</th><th>类型</th><th>名称</th><th>现价</th><th>变化</th><th>当前涨幅</th><th>间隔</th><th></th></tr>
       </thead>
@@ -26,7 +37,7 @@ function LiveTable({ events, onOpenStock }) {
         {events.length === 0 && (
           <tr><td colSpan={8} className="empty">暂无异动 —— 服务端每轮全市场快照（5000+ 只）对比上一轮，出现急拉/跳水/触板/炸板会立即记录并持久化，刷新不丢</td></tr>
         )}
-        {events.map((e) => (
+        {rows.map((e) => (
           <tr key={e.t + '-' + e.code + '-' + e.type} className={e.type === '急拉' || e.type === '触板' ? 'row-up' : e.type === '跳水' || e.type === '跌停' ? 'row-down' : ''}>
             <td className="muted">{new Date(e.t).toLocaleTimeString('zh-CN', { hour12: false })}</td>
             <td><span className={`lb ${TYPE_LB[e.type] || ''}`}>{e.type}</span></td>
@@ -42,6 +53,7 @@ function LiveTable({ events, onOpenStock }) {
         ))}
       </tbody>
     </table>
+    </>
   );
 }
 
@@ -164,6 +176,61 @@ function ReviewPanel({ date, onOpenStock }) {
   );
 }
 
+// 封板候选面板：盘中实时扫描「即将封板」的票（15 秒刷新，异动→快速买入辅助）
+function SealupPanel({ onOpenStock }) {
+  const [d, setD] = useState(null);
+  useEffect(() => {
+    let stop = false;
+    const load = () => api('sealup').then((x) => { if (!stop && x && !x.error) setD(x); }).catch(() => {});
+    load();
+    if (CLOUD) return () => { stop = true; };
+    const t = setInterval(load, 15_000);
+    return () => { stop = true; clearInterval(t); };
+  }, []);
+
+  if (!d || !d.list?.length) return null; // 无冲板区候选不占位
+
+  return (
+    <div className="panel" style={{ marginBottom: 12, borderColor: 'var(--up)' }}>
+      <h3>封板候选 · 即将封板<span className="page-tag">15 秒刷新 · 扫描 {d.scanned} 只冲板区</span></h3>
+      <table className="tbl compact">
+        <thead><tr><th>股票</th><th>涨幅</th><th>距涨停</th><th>板块效应</th><th>量比</th><th>大单</th><th>分</th><th>买法</th></tr></thead>
+        <tbody>
+          {d.list.map((c) => (
+            <tr key={c.code}>
+              <td className="name">
+                <span className="name-link" onClick={() => onOpenStock?.(c.code, c.name)}>{c.name}</span>
+                <div className="muted" style={{ fontSize: 10 }}>{c.industry}{c.indZtCount > 0 ? ` · 板块已 ${c.indZtCount} 板` : ''}</div>
+              </td>
+              <td className="bold up">{c.pct}%</td>
+              <td>{c.toLimitPct}%</td>
+              <td>
+                {c.indMaxLb >= 3 ? <span className="lb lb-high">{c.indMaxLb}板带队</span>
+                  : c.indZtCount >= 2 ? <span className="lb lb-warn">{c.indZtCount}家涨停</span>
+                    : <span className="muted">{c.indZtCount || '—'}</span>}
+              </td>
+              <td className={c.volRatio >= 3 ? 'up bold' : ''}>{c.volRatio ?? '—'}</td>
+              <td>
+                {c.bigOrder === 'bigbuy2' && <span className="lb lb-high">扫货{c.streak}分钟</span>}
+                {c.bigOrder === 'bigbuy' && <span className="lb lb-warn">主动买入</span>}
+                {c.bigOrder === 'bigsell' && <span className="lb lb-green">出货</span>}
+                {c.bigOrder === 'bigsell2' && <span className="lb lb-green">出货{c.streak}分钟</span>}
+                {!c.bigOrder && <span className="muted">监控中</span>}
+              </td>
+              <td className="bold">{c.score}</td>
+              <td className="seal-buy">
+                {c.buy}
+                {c.risks.length > 0 && <div className="down" style={{ fontSize: 10 }}>⚠ {c.risks.join('；')}</div>}
+              </td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+      <div className="hint">{d.note}</div>
+    </div>
+  );
+}
+
 export default function AnomalyPage({ tick, watch, pools, onOpenStock }) {
   const [tab, setTab] = useState('live');
   const [events, setEvents] = useState([]);
@@ -247,7 +314,10 @@ export default function AnomalyPage({ tick, watch, pools, onOpenStock }) {
       </div>
 
       {tab === 'live' ? (
-        <LiveTable events={events} onOpenStock={onOpenStock} />
+        <>
+          <SealupPanel onOpenStock={onOpenStock} />
+          <LiveTable events={events} onOpenStock={onOpenStock} />
+        </>
       ) : (
         <>
           <div className="toolbar">

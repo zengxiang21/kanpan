@@ -33,11 +33,20 @@ export function connect(onData, onStatus) {
     };
   };
 
-  // 先拉一次快照，SSE 建立前也有数据可看
-  fetch('/api/snapshot')
-    .then((r) => r.json())
-    .then((json) => onData({ type: 'snapshot', ...json }))
-    .catch(() => {});
+  // 先拉一次快照，SSE 建立前也有数据可看。
+  // 失败不能静默吞掉：重试 2 次，仍失败则上报，由 App 显示可见提示（避免整页长期「连接行情服务中…」）
+  const loadSnapshot = (attempt = 0) => {
+    if (closed) return;
+    fetch('/api/snapshot')
+      .then((r) => { if (!r.ok) throw new Error('snapshot HTTP ' + r.status); return r.json(); })
+      .then((json) => onData({ type: 'snapshot', ...json }))
+      .catch(() => {
+        if (closed) return;
+        if (attempt < 2) setTimeout(() => loadSnapshot(attempt + 1), 1500 * (attempt + 1));
+        else onData({ type: 'snapshot-error' });
+      });
+  };
+  loadSnapshot();
 
   open();
   return () => {

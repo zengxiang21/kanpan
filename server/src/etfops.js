@@ -1,0 +1,1068 @@
+// ETF 作战（2026-11-09/10 落地，方案见 ctmp/ling-test/ETF作战_功能设计与实现方案.md + 策略库.md）：
+// 双方案：A 顺势跟强（大盘档位→方向赛马→组内最佳→T+0/T+1）｜B 回踩低吸（强势后缩量回踩 MA10 清单）
+// 时点：分时 VWAP（低吸买/突破买/高抛卖/跌破卖/观望）；提醒：买入+卖出信号都推 Bark（各 45 分钟冷却）
+// 长线：技术面+蛋卷估值双确认；量化：每日存档→次日回填→胜率
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { fetchGBK, getQuotes } from './em.js';
+import { sendPush } from './push.js';
+import { buildEtfMinute } from './etfminute.js';
+import { getUser } from './userstore.js';
+import { buildPlansWithTimeout } from './plancache.js';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const ARCHIVE_DIR = path.join(__dirname, '..', 'data', 'etfops');
+
+// ── ETF 推送总开关（2026-11-11 用户要求：「etf 不要推送了」）──
+// 覆盖：卖出信号 / 回踩到位 / 已过不追价 / 今日最优 / 明日观察单 / 竞价三剑客 / 自选竞价可买
+// 只静音 Bark 通知；扫描、存档、页面数据（watchToday/auction3/picks 等）全部照常，随时可看。
+// 想恢复推送：把下面改成 true 即可。
+const ETF_PUSH_ENABLED = false;
+const pushEtf = (payload) => (ETF_PUSH_ENABLED
+  ? sendPush(payload).catch(() => {})
+  : Promise.resolve({ skipped: 'etf-push-disabled' }));
+const KCACHE = new Map();          // code_n → { at, bars } 新浪日K缓存 30 分钟
+const PUSH_BUY = new Map();        // code → 上次买入信号推送 ts
+const PUSH_SELL = new Map();       // code → 上次卖出信号推送 ts
+const PULL_LOG = new Map();        // code → 上次「回踩到位」推送 ts（2 小时冷却）
+const SR_LOG = new Map();          // code → 上次「压力/支撑逼近」推送 ts（1 小时冷却，2026-11-13）
+let lastPushCycle = 0;
+let picksPushDay = '';
+let lastChaseCycle = 0;
+let lastPullCycle = 0;
+
+// 全市场 ETF 实时行情（涨幅排序用；fs=b:MK0021~24 场内基金，按代码前缀过滤纯 ETF）
+// 2026-11-11 修复：东财 clist pz 上限 100（pz=3000 实测只回 100 行→过滤后 97 只永远过不了 >100 门槛）→ 按 total 分页抓全
+const RANK_URL = 'https://push2.eastmoney.com/api/qt/clist/get?po=1&np=1&fltt=2&invt=2&fid=f6'
+  + '&fs=b:MK0021,b:MK0022,b:MK0023,b:MK0024&fields=f12,f14,f2,f3,f6&pz=100&pn=';
+let rankCache = { at: 0, rows: [] };
+export async function etfAllRank() {
+  if (rankCache.rows.length && Date.now() - rankCache.at < 60_000) return rankCache.rows;
+  const diffs = [];
+  let total = 0, firstOk = false;
+  for (let pn = 1; pn <= 25; pn++) {
+    let data = null;
+    for (let i = 0; i < 2 && !data; i++) {
+      try {
+        const r = await fetch(RANK_URL + pn, { headers: { Referer: 'https://quote.eastmoney.com/', 'User-Agent': 'Mozilla/5.0' }, signal: AbortSignal.timeout(9000) });
+        if (!r.ok) throw new Error('HTTP ' + r.status);
+        data = await r.json();
+      } catch { await new Promise((res) => setTimeout(res, 300)); }
+    }
+    const diff = data?.data?.diff || [];
+    if (!diff.length) break;
+    firstOk = true;
+    total = data.data.total || total;
+    diffs.push(...diff);
+    if (diffs.length >= total) break;
+  }
+  const rows = diffs
+    .filter((x) => /^(5(1|6|8)|15)/.test(String(x.f12))) // 只留 ETF（去 LOF/分级）
+    .map((x) => ({ code: String(x.f12), name: x.f14, price: x.f2, pct: x.f3, amountYi: x.f6 != null ? +(x.f6 / 1e8).toFixed(2) : null }))
+    .filter((x) => Number.isFinite(x.price) && Number.isFinite(x.pct))
+    .sort((a, b) => b.pct - a.pct);
+  if (rows.length > 300) {
+    rankCache = { at: Date.now(), rows };
+    try { fs.writeFileSync(path.join(__dirname, '..', 'data', 'etf-rank-cache.json'), JSON.stringify({ at: Date.now(), rows })); } catch { /* 忽略 */ }
+    return rows;
+  }
+  // 深夜维护窗/接口失败：读上次成功的磁盘缓存（cached 标记诚实展示）
+  try {
+    const saved = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'data', 'etf-rank-cache.json'), 'utf8'));
+    if (saved.rows?.length) return saved.rows.map((r) => ({ ...r, cached: true }));
+  } catch { /* 无缓存 */ }
+  return [];
+}
+
+const shDay = () => new Date().toLocaleDateString('sv-SE', { timeZone: 'Asia/Shanghai' }).replace(/-/g, '');
+const secidOf = (code) => (/^(5|6|9)/.test(code) ? '1.' : '0.') + code;
+const symOf = (code) => (/^(5|6|9)/.test(code) ? 'sh' : 'sz') + code;
+
+// ── 方向 → ETF 映射表（83 行业对照后的关键词匹配版；每方向候选按优先级排列，赛马选最优）──
+const DIR_ETF_MAP = [
+  { kw: '计算机', etfs: [{ code: '588200', name: '科创芯片ETF' }, { code: '512480', name: '半导体ETF' }, { code: '159995', name: '芯片ETF' }, { code: '159998', name: '计算机ETF' }] },
+  { kw: '通信', etfs: [{ code: '515050', name: '5G通信ETF' }] },
+  { kw: '电气机械', etfs: [{ code: '515030', name: '新能源车ETF' }, { code: '515790', name: '光伏ETF' }, { code: '159755', name: '电池ETF' }] },
+  { kw: '医药', etfs: [{ code: '512010', name: '医药ETF' }] },
+  { kw: '卫生', etfs: [{ code: '512170', name: '医疗ETF' }] },
+  { kw: '酒', etfs: [{ code: '512690', name: '酒ETF' }] },
+  { kw: '食品', etfs: [{ code: '515170', name: '食品饮料ETF' }] },
+  { kw: '农业', etfs: [{ code: '159865', name: '养殖ETF' }] },
+  { kw: '畜牧业', etfs: [{ code: '159865', name: '养殖ETF' }] },
+  { kw: '汽车', etfs: [{ code: '516110', name: '汽车ETF' }] },
+  { kw: '有色金属', etfs: [{ code: '512400', name: '有色金属ETF' }] },
+  { kw: '煤炭', etfs: [{ code: '515220', name: '煤炭ETF' }] },
+  { kw: '黑色金属', etfs: [{ code: '515210', name: '钢铁ETF' }] },
+  { kw: '化学', etfs: [{ code: '159870', name: '化工ETF' }] },
+  { kw: '橡胶和塑料', etfs: [{ code: '159870', name: '化工ETF' }] },
+  { kw: '非金属矿物', etfs: [{ code: '159745', name: '建材ETF' }] },
+  { kw: '电力', etfs: [{ code: '159611', name: '电力ETF' }] },
+  { kw: '燃气', etfs: [{ code: '159611', name: '电力ETF' }] },
+  { kw: '货币金融服务', etfs: [{ code: '512800', name: '银行ETF' }, { code: '512880', name: '证券ETF' }] },
+  { kw: '资本市场', etfs: [{ code: '512880', name: '证券ETF' }] },
+  { kw: '保险', etfs: [{ code: '512070', name: '保险ETF' }] },
+  { kw: '房地产', etfs: [{ code: '512200', name: '房地产ETF' }] },
+  { kw: '土木工程', etfs: [{ code: '512200', name: '房地产ETF' }] },
+  { kw: '建筑装饰', etfs: [{ code: '512200', name: '房地产ETF' }] },
+  { kw: '房屋建筑', etfs: [{ code: '512200', name: '房地产ETF' }] },
+  { kw: '铁路、船舶、航空航天', etfs: [{ code: '512660', name: '军工ETF' }] },
+  { kw: '专用设备', etfs: [{ code: '512660', name: '军工ETF' }] },
+  { kw: '通用设备', etfs: [{ code: '512660', name: '军工ETF' }] },
+  { kw: '仪器仪表', etfs: [{ code: '512660', name: '军工ETF' }] },
+  { kw: '软件', etfs: [{ code: '159998', name: '计算机ETF' }] },
+  { kw: '互联网', etfs: [{ code: '513050', name: '中概互联ETF', t0: true }] },
+  { kw: '电信', etfs: [{ code: '515050', name: '5G通信ETF' }] },
+  { kw: '广播', etfs: [{ code: '512980', name: '传媒ETF' }] },
+  { kw: '电影', etfs: [{ code: '512980', name: '传媒ETF' }] },
+  { kw: '生态保护', etfs: [{ code: '512580', name: '环保ETF' }] },
+  { kw: '零售', etfs: [{ code: '159928', name: '消费ETF' }] },
+  { kw: '批发', etfs: [{ code: '159928', name: '消费ETF' }] },
+  { kw: '纺织', etfs: [{ code: '159928', name: '消费ETF' }] },
+  { kw: '家具', etfs: [{ code: '159928', name: '消费ETF' }] },
+  { kw: '文体', etfs: [{ code: '159928', name: '消费ETF' }] },
+];
+
+// ETF → 蛋卷指数名精确映射（2026-11-09 实测蛋卷 63 指数名单后逐个对齐；未列出的标「估值缺」）
+const DJ_NAME_MAP = {
+  512480: '中证电子', 159995: '中证电子', 159998: '全指信息', 515050: '5G通讯',
+  513050: '中概互联50', 513130: '恒生科技', 513100: '纳指100', 513500: '标普500', 159920: '恒生指数',
+  512010: '全指医药', 512170: '中证医疗',
+  512690: '中证白酒', 515170: '国证食品', 159928: '主要消费',
+  515220: '中证煤炭', 512800: '中证银行', 512880: '证券公司', 512200: '国证地产',
+  512660: '中证军工', 512580: '中证环保', 515030: '新能源车',
+  510300: '沪深300', 510050: '上证50', 510500: '中证500', 159915: '创业板', 588000: '科创50',
+  159845: '中证1000', 510880: '中证红利',
+};
+
+// T+0 品种池（硬编码：跨境/商品/债券 = 当日回转交易；规则稳定，新品种手工补）
+export const T0_POOL = [
+  { code: '513130', name: '恒生科技', market: '跨境' },
+  { code: '513050', name: '中概互联', market: '跨境' },
+  { code: '159920', name: '恒生ETF', market: '跨境' },
+  { code: '513100', name: '纳指ETF', market: '跨境' },
+  { code: '513500', name: '标普500', market: '跨境' },
+  { code: '518880', name: '黄金ETF', market: '商品' },
+  { code: '501018', name: '南方原油', market: '商品' },
+  { code: '511260', name: '十年国债', market: '债券' },
+];
+
+// 回踩低吸扫描池（方向映射全量 + 主流宽基/稀缺标的兜底）
+const DIP_EXTRA = [
+  { code: '510300', name: '沪深300ETF' }, { code: '159915', name: '创业板ETF' },
+  { code: '588000', name: '科创50ETF' }, { code: '518880', name: '黄金ETF' },
+  { code: '513130', name: '恒生科技' }, { code: '510880', name: '红利ETF' },
+];
+
+// ── 数据获取 ──
+// 新浪日K（白天可用）：[{date, open, close, high, low, volume}]
+// 2026-11-13：补 open/high/low（原只取 date/close/volume，算压力位/支撑位的前期高低点不够用）
+export async function sinaDaily(code, n = 90) {
+  const key = code + '_' + n;
+  const c = KCACHE.get(key);
+  if (c && Date.now() - c.at < 30 * 60_000) return c.bars;
+  const url = `https://quotes.sina.cn/cn/api/json_v2.php/CN_MarketDataService.getKLineData?symbol=${symOf(code)}&scale=240&ma=no&datalen=${n}`;
+  const d = JSON.parse(await fetchGBK(url, { Referer: 'https://finance.sina.com.cn/' }, 12000));
+  const bars = Array.isArray(d) ? d.map((x) => ({
+    date: String(x.day).replace(/-/g, ''),
+    open: +x.open, close: +x.close, high: +x.high, low: +x.low, volume: +x.volume,
+  })) : [];
+  KCACHE.set(key, { at: Date.now(), bars });
+  return bars;
+}
+
+// 东财 trends2 分时（含量额，VWAP 自算）：[{dt, hm, price, vol(手), amount(元)}]
+async function trendsOne(code, ndays = 1) {
+  const url = `https://push2his.eastmoney.com/api/qt/stock/trends2/get?secid=${secidOf(code)}&fields1=f1,f2,f3,f4,f5,f6,f7,f8&fields2=f51,f53,f56,f57,f58&iscr=0&ndays=${ndays}`;
+  const r = await fetch(url, { headers: { Referer: 'https://quote.eastmoney.com/', 'User-Agent': 'Mozilla/5.0' }, signal: AbortSignal.timeout(9000) });
+  if (!r.ok) throw new Error('trends ' + r.status);
+  const j = await r.json();
+  return (j?.data?.trends || []).map((line) => {
+    const f = line.split(',');
+    return { dt: f[0], hm: f[0].slice(11, 16), price: +f[1] || null, vol: +f[2] || 0, amount: +f[3] || 0 };
+  });
+}
+
+// ── 长线低估分（技术面 + 蛋卷估值面双确认）──
+function techScore(bars, dj) {
+  if (!bars || bars.length < 25) return null;
+  const closes = bars.map((b) => b.close);
+  const c = closes.at(-1);
+  const win = closes.slice(-60);
+  const max60 = Math.max(...win), min60 = Math.min(...win);
+  const drawdown = +((1 - c / max60) * 100).toFixed(1);
+  const pos = max60 > min60 ? +((c - min60) / (max60 - min60)).toFixed(2) : 0.5;
+  const ma = (n) => closes.slice(-n).reduce((a, b) => a + b, 0) / Math.min(n, closes.length);
+  const ma20 = +ma(20).toFixed(3), ma60 = bars.length >= 60 ? +ma(60).toFixed(3) : null;
+  const below = c < ma20 && (ma60 == null || c < ma60);
+  let g = 0, l = 0;
+  for (let i = closes.length - 14; i < closes.length; i++) {
+    if (i <= 0) continue;
+    const ch = closes[i] - closes[i - 1];
+    if (ch > 0) g += ch; else l -= ch;
+  }
+  const rsi = g + l > 0 ? Math.round((g / (g + l)) * 100) : 50;
+  const amtAvg = bars.slice(-20).reduce((a, b) => a + b.volume * b.close, 0) / Math.min(20, bars.length);
+  let s = 0;
+  s += drawdown >= 15 ? 30 + Math.min(25, (drawdown - 15) * 2.5) : drawdown >= 10 ? 12 : 0;
+  s += pos <= 0.25 ? 25 : pos <= 0.4 ? 14 : 0;
+  s += below ? 15 : pos < 0.5 ? 8 : 0;
+  s += rsi < 30 ? 22 : rsi < 40 ? 12 : rsi < 50 ? 5 : 0;
+  let estLabel = '—', doubleOk = false, djInfo = null;
+  if (dj) {
+    const pct = Math.min(dj.pePct ?? 1, dj.pbPct ?? 1);
+    djInfo = { index: dj.name, pePct: dj.pePct, pbPct: dj.pbPct, eva: dj.eva };
+    if (dj.eva === 'low') { s += 20; estLabel = '低估'; }
+    else if (dj.eva === 'mid') { s += 5; estLabel = '中位'; }
+    else { s -= 15; estLabel = '高估'; }
+    if (pct < 0.3) s += 12;
+    doubleOk = estLabel === '低估' || pct < 0.3;
+  }
+  const score = Math.max(0, Math.min(100, Math.round(s)));
+  const suggestion = amtAvg < 3e7 ? null
+    : score >= 70 && (doubleOk || !dj) ? '严重低估 · 可分批/定投'
+    : score >= 50 ? '偏低估 · 小仓分批' : null;
+  return { score, drawdown, pos, rsi14: rsi, ma20, ma60, below, estLabel, doubleOk, dj: djInfo, suggestion };
+}
+
+// ── 分时 VWAP 信号（买：低吸/突破；卖：高抛/跌破）──
+function vwapSignal(mins) {
+  if (!mins || mins.length < 5) return { signal: '分时不可用', vwap: null, dev: null, note: '' };
+  const today = mins.filter((m) => m.hm >= '09:30');
+  const ms = today.length >= 5 ? today : mins;
+  if (ms.length < 5) return { signal: '分时不可用', vwap: null, dev: null, note: '' };
+  let amt = 0, vol = 0;
+  const prices = ms.map((m) => m.price).filter((p) => p > 0);
+  for (const m of ms) { amt += m.amount; vol += m.vol; }
+  let vwap = vol > 0 ? amt / (vol * 100) : null;
+  const meanP = prices.reduce((a, b) => a + b, 0) / prices.length;
+  if (vwap == null || vwap < meanP * 0.5 || vwap > meanP * 2) vwap = meanP; // 量纲兜底
+  const price = prices.at(-1);
+  const dev = +((price / vwap - 1) * 100).toFixed(2);
+  const prevM = ms.at(-2);
+  const prevVwap = (() => {
+    let a = 0, v = 0;
+    for (const m of ms.slice(0, -1)) { a += m.amount; v += m.vol; }
+    return v > 0 ? a / (v * 100) : vwap;
+  })();
+  const volLast = ms.at(-1).vol, volAvg = vol / ms.length;
+  const lows = prices.slice(-6);
+  const rising = lows.length && price > Math.min(...lows) * 1.001;
+  const stall = lows.length >= 2 ? Math.abs(price / lows.at(-2) - 1) * 100 < 0.3 : false;
+  let signal = '观望', note = '';
+  if (prevM && prevM.price != null && prevM.price <= prevVwap && price > vwap && volLast > volAvg * 1.3) { signal = '突破买'; note = '放量上穿分时均价'; }
+  else if (dev <= -0.8 && rising) { signal = '低吸买'; note = `低于均价线 ${Math.abs(dev)}% 且止跌`; }
+  else if (dev >= 1.5 && stall) { signal = '高抛卖'; note = `高于均价线 ${dev}% 且滞涨`; }
+  else if (prevM && prevM.price != null && prevM.price >= prevVwap && price < vwap) { signal = '跌破卖'; note = '跌破分时均价线'; }
+  return { signal, vwap: +vwap.toFixed(3), dev, note };
+}
+
+// ── 方案B 回踩低吸扫描：近期强势 + 缩量回踩 MA10 ──
+// 条件：5日动量>0（近期强势）· 距10日高回踩 2~8%（回调不破位）· 收盘 ≥ MA10×0.99（站稳/贴线）· 今日量 ≤ 5日均量（缩量）
+// 打分 = 动量强度 + 回踩深度适中 + 站稳 + 缩量
+function dipScan(bars) {
+  if (!bars || bars.length < 21) return null;
+  const closes = bars.map((b) => b.close);
+  const c = closes.at(-1);
+  const h10 = Math.max(...closes.slice(-10));
+  const pullback = +((1 - c / h10) * 100).toFixed(1);
+  const ma10 = closes.slice(-10).reduce((a, b) => a + b, 0) / 10;
+  const ma10Dist = +((c / ma10 - 1) * 100).toFixed(1);
+  const mom5 = +((c / closes.at(-6) - 1) * 100).toFixed(2);
+  const vols = bars.map((b) => b.volume);
+  const volRatio = vols.slice(-6, -1).reduce((a, b) => a + b, 0) > 0 ? +(vols.at(-1) / (vols.slice(-6, -1).reduce((a, b) => a + b, 0) / 5)).toFixed(2) : null;
+  const strong = mom5 > 0;
+  const pbOk = pullback >= 2 && pullback <= 8;
+  const stand = ma10Dist >= -1;
+  const shrink = volRatio != null && volRatio <= 1.05;
+  if (!(strong && pbOk && stand && shrink)) return null;
+  let s = 0;
+  s += Math.min(30, Math.max(0, mom5) * 6);
+  s += pullback >= 3 && pullback <= 6 ? 30 : 20;
+  s += stand && ma10Dist >= 0 ? 25 : 15;
+  s += volRatio != null && volRatio <= 0.8 ? 15 : 8;
+  return { dipScore: Math.round(Math.min(100, s)), mom5, pullback, ma10Dist, volRatio };
+}
+
+// ── ETF 压力位 / 支撑位（2026-11-13 用户需求：加压力位和支撑位提醒）──
+// 多源取整，只保留与现价同侧有效的位：
+//   支撑 = 现价下方：MA5/MA10/MA20/MA60、20/60日最低、布林下轨(20,2σ)
+//   压力 = 现价上方：MA5/MA10/MA20/MA60、20/60日最高、布林上轨(20,2σ)
+// 取「最近的一条」+ 距离%，另附 top3 备选。ETF 是宽基/行业指数工具，
+// 均线与区间高低点比个股的筹码密集区更稳，故不引入成交量分布（VWAP 已在分时信号里）。
+function srLevels(bars, price) {
+  if (!bars || bars.length < 25) return null;
+  const closes = bars.map((b) => b.close);
+  const c = price != null && price > 0 ? price : closes.at(-1);
+  if (!(c > 0)) return null;
+  const ma = (n) => (closes.length >= n ? +(closes.slice(-n).reduce((a, b) => a + b, 0) / n).toFixed(3) : null);
+  const hi = (n) => (bars.length >= n ? +Math.max(...bars.slice(-n).map((b) => b.high)).toFixed(3) : null);
+  const lo = (n) => (bars.length >= n ? +Math.min(...bars.slice(-n).map((b) => b.low)).toFixed(3) : null);
+  // 布林带（20日，2σ）
+  let bollUp = null, bollDn = null;
+  const ma20v = ma(20);
+  if (ma20v != null && closes.length >= 20) {
+    const sd = Math.sqrt(closes.slice(-20).reduce((a, b) => a + (b - ma20v) ** 2, 0) / 20);
+    bollUp = +(ma20v + 2 * sd).toFixed(3);
+    bollDn = +(ma20v - 2 * sd).toFixed(3);
+  }
+  const cands = [];
+  const push = (name, p) => { if (p != null && p > 0 && Number.isFinite(p)) cands.push({ name, price: p }); };
+  push('MA5', ma(5)); push('MA10', ma(10)); push('MA20', ma(20)); push('MA60', ma(60));
+  push('20日高', hi(20)); push('60日高', hi(60));
+  push('20日低', lo(20)); push('60日低', lo(60));
+  push('布林上轨', bollUp); push('布林下轨', bollDn);
+  // 同侧过滤：支撑须低于现价，压力须高于现价（0.1% 缓冲避免贴脸误判）
+  const supports = cands.filter((x) => x.price < c * 0.999).sort((a, b) => b.price - a.price);
+  const pressures = cands.filter((x) => x.price > c * 1.001).sort((a, b) => a.price - b.price);
+  const near = (arr) => (arr.length ? { ...arr[0], dist: +((arr[0].price / c - 1) * 100).toFixed(2) } : null);
+  return {
+    price: +c.toFixed(3),
+    support: near(supports),
+    pressure: near(pressures),
+    supports: supports.slice(0, 3),
+    pressures: pressures.slice(0, 3),
+  };
+}
+
+const SR_ALERT_PCT = 1.5;   // 进入 1.5% 带内才提醒（ETF 日内波动通常 <2%，1.5% 够灵敏又不噪）
+
+/** 接近压力/支撑的提醒；同侧只报最近的一条。返回 null = 不在提醒带内
+ *  注意：字段名用 srName/srPrice/srDist 而非 name/price，避免和 ETF 行自身的
+ *        name（ETF 名）/price（现价）在 {...r, ...al} 展开时互相覆盖 */
+function srAlert(sr) {
+  if (!sr) return null;
+  if (sr.support && Math.abs(sr.support.dist) <= SR_ALERT_PCT) {
+    return { side: 'support', srName: sr.support.name, srPrice: sr.support.price, dist: sr.support.dist,
+      msg: `逼近支撑 ${sr.support.name} ${sr.support.price}（${sr.support.dist}%）· 回踩到位可低吸` };
+  }
+  if (sr.pressure && Math.abs(sr.pressure.dist) <= SR_ALERT_PCT) {
+    return { side: 'pressure', srName: sr.pressure.name, srPrice: sr.pressure.price, dist: sr.pressure.dist,
+      msg: `逼近压力 ${sr.pressure.name} ${sr.pressure.price}（+${sr.pressure.dist}%）· 冲高注意兑现` };
+  }
+  return null;
+}
+
+// ── 信号存档 + 次日回填 + 胜率统计 ──
+function archiveFile(day) { return path.join(ARCHIVE_DIR, day + '.json'); }
+function loadArchive(day) {
+  try { return JSON.parse(fs.readFileSync(archiveFile(day), 'utf8')); } catch { return null; }
+}
+function saveArchive(a) {
+  fs.mkdirSync(ARCHIVE_DIR, { recursive: true });
+  fs.writeFileSync(archiveFile(a.day), JSON.stringify(a));
+}
+
+function backfillArchives() {
+  if (!fs.existsSync(ARCHIVE_DIR)) return;
+  for (const f of fs.readdirSync(ARCHIVE_DIR)) {
+    if (!/^\d{8}\.json$/.test(f)) continue;
+    const day = f.slice(0, 8);
+    if (day === shDay()) continue;
+    const a = loadArchive(day);
+    if (!a || a.backfilled) continue;
+    const codes = [...new Set(a.rows.map((r) => r.code))];
+    Promise.all(codes.map((c) => sinaDaily(c, 30).catch(() => null))).then((arr) => {
+      const barsBy = new Map(codes.map((c, i) => [c, arr[i]]));
+      for (const r of a.rows) {
+        const bars = barsBy.get(r.code);
+        if (!bars) continue;
+        const after = bars.filter((b) => b.date > day);
+        if (after.length >= 1) r.ret1 = +((after[0].close / r.price - 1) * 100).toFixed(2);
+        if (after.length >= 5) r.ret5 = +((after[4].close / r.price - 1) * 100).toFixed(2);
+      }
+      a.backfilled = true;
+      saveArchive(a);
+    }).catch(() => {});
+  }
+}
+
+function backtestStats() {
+  const files = fs.existsSync(ARCHIVE_DIR) ? fs.readdirSync(ARCHIVE_DIR).filter((f) => /^\d{8}\.json$/.test(f)) : [];
+  const agg = new Map();
+  const add = (key, ret) => {
+    if (ret == null) return;
+    const k = agg.get(key) || { n: 0, win: 0, sum: 0 };
+    k.n++; if (ret > 0) k.win++; k.sum += ret;
+    agg.set(key, k);
+  };
+  for (const f of files) {
+    const a = loadArchive(f.slice(0, 8));
+    if (!a || !a.backfilled) continue;
+    for (const r of a.rows) {
+      if (r.kind === 'pick') add('综合选优', r.ret1);
+      if (r.kind === 'long') add('long', r.ret1 ?? null);
+      else if (r.kind === 'dip') add('回踩低吸', r.ret1);
+      else if (r.signal === '低吸买') add('低吸买', r.ret1);
+      else if (r.signal === '突破买') add('突破买', r.ret1);
+      if (r.kind !== 'long') add('shortAll', r.ret1);
+    }
+  }
+  const fmt = (k) => {
+    const v = agg.get(k);
+    if (!v) return null;
+    return { n: v.n, win: Math.round((v.win / v.n) * 100), avg1: +(v.sum / v.n).toFixed(2) };
+  };
+  return {
+    days: files.length,
+    short: fmt('shortAll'),
+    pick: fmt('综合选优'),
+    long: fmt('long'),
+    dip: fmt('回踩低吸'),
+    signals: ['低吸买', '突破买'].map((k) => ({ signal: k, ...fmt(k) })).filter((x) => x.n),
+  };
+}
+
+let btCache = { at: 0, map: new Map() };
+function backtestSignalMap() {
+  if (btCache.map.size && Date.now() - btCache.at < 60_000) return btCache.map;
+  const bt = backtestStats();
+  const m = new Map();
+  for (const s of bt.signals || []) m.set(s.signal, s);
+  if (bt.short) m.set('shortAll', bt.short);
+  if (bt.dip) m.set('回踩低吸', bt.dip);
+  btCache = { at: Date.now(), map: m };
+  return m;
+}
+
+// 蛋卷估值（30 分钟缓存）
+let djCache = { at: 0, items: [] };
+function getDanjuan() {
+  if (djCache.items.length && Date.now() - djCache.at < 30 * 60_000) return djCache;
+  fetch('https://danjuanfunds.com/djapi/index_eva/dj', { headers: { 'User-Agent': 'Mozilla/5.0' }, signal: AbortSignal.timeout(9000) })
+    .then((r) => r.json())
+    .then((j) => {
+      const items = (j?.data?.items || []).map((x) => ({
+        code: x.index_code, name: x.name, pe: x.pe, pb: x.pb,
+        pePct: x.pe_percentile != null ? +x.pe_percentile.toFixed(3) : null,
+        pbPct: x.pb_percentile != null ? +x.pb_percentile.toFixed(3) : null,
+        eva: x.eva_type || null,
+      }));
+      if (items.length) djCache = { at: Date.now(), items };
+    })
+    .catch(() => {});
+  return djCache;
+}
+
+// ── 主流程 ──
+let lastBuild = { at: 0, data: null };
+
+export async function buildEtfops(state, opts = {}) {
+  const now = Date.now();
+  if (!opts.force && lastBuild.data && now - lastBuild.at < 45_000) return lastBuild.data;
+
+  const day = shDay();
+  const tick = state.tick || {};
+  const env = tick.env || {};
+  const level = env.level || 'cool';
+  const regime = {
+    level,
+    score: env.total ?? null,
+    label: env.label || '—',
+    advice: env.advice || '',
+    cycleStage: tick.cycleStage || null,
+    advancers: tick.advancers ?? null,
+    decliners: tick.decliners ?? null,
+    mode: level === 'hot' || level === 'warm' ? '积极做多 · 可 T+1（强势方向行业ETF 博次日）'
+      : level === 'cool' ? '只低吸 · 偏 T+0 当日了结'
+      : '不开新仓 · 仅长线低估分批',
+  };
+
+  const { buildHeatmap } = await import('./heatmap.js');
+  const hm = state.marketSweep ? buildHeatmap(state.marketSweep, state.pools) : null;
+  const strongDirs = (hm?.groups || []).slice(0, 6).map((g) => ({
+    industry: g.industry, heat: g.heat, avgPct: g.avgPct, limitUp: g.limitUp,
+    leader: g.leader ? `${g.leader.name} ${g.leader.pct?.toFixed(1)}%` : null,
+  }));
+
+  // ═══ 方案A 顺势跟强：先选方向 → 同方向内赛马选最好的一只 ═══
+  // 组内打分 = 当日涨幅排名 + 近5日动量排名 + 成交额排名（rank 加总，越小越好）
+  const short = [];
+  const dip = [];
+  const pushCands = [];
+  const srCands = [];   // 压力位/支撑位逼近候选（2026-11-13）
+  const srSeen = new Set(); // code → 已入 srCands，避免同一 ETF 在 short/dip/picks 重复入队
+  const phase = tick.phase || '';
+  const live = phase === 'open' || phase === 'auction_end';
+
+  if (level !== 'freeze' && strongDirs.length) {
+    const groups = [];
+    for (const d of strongDirs) {
+      const cand = [];
+      for (const m of DIR_ETF_MAP.filter((m) => d.industry.includes(m.kw))) {
+        for (const e of m.etfs) if (!cand.find((x) => x.code === e.code)) cand.push({ ...e, t0: !!e.t0 });
+      }
+      if (cand.length) groups.push({ dir: d, cand });
+    }
+    const union = [];
+    for (const g of groups) for (const e of g.cand) if (!union.find((x) => x.code === e.code)) union.push(e.code);
+    const quotes = await getQuotes(union).catch(() => []);
+    const qMap = new Map((quotes || []).map((q) => [q.code, q]));
+    const momMap = new Map();
+    await Promise.all(union.map(async (c) => {
+      try {
+        const bars = await sinaDaily(c, 30);
+        if (bars && bars.length >= 6) momMap.set(c, +((bars.at(-1).close / bars.at(-6).close - 1) * 100).toFixed(2));
+      } catch { /* 可选 */ }
+    }));
+    for (const g of groups) {
+      const scored = g.cand.map((e) => {
+        const q = qMap.get(e.code) || {};
+        return { ...e, pct: q.pct ?? null, amountYi: q.amount != null ? +(q.amount / 1e8).toFixed(2) : null, mom5: momMap.get(e.code) ?? null };
+      });
+      const rk = (vals) => {
+        const idx = vals.map((v, i) => [v ?? -1e9, i]).sort((a, b) => b[0] - a[0]);
+        const out = new Array(vals.length);
+        idx.forEach(([, i], rank) => { out[i] = rank + 1; });
+        return out;
+      };
+      const rPct = rk(scored.map((x) => x.pct));
+      const rMom = rk(scored.map((x) => x.mom5));
+      const rLiq = rk(scored.map((x) => x.amountYi));
+      let best = null;
+      scored.forEach((x, i) => {
+        x.rankSum = rPct[i] + rMom[i] + rLiq[i];
+        if (!best || x.rankSum < best.rankSum) best = x;
+      });
+      if (!best) continue;
+      short.push({
+        code: best.code, name: best.name,
+        kind: best.t0 ? 'T+0' : 'T+1',
+        industries: [g.dir.industry],
+        heat: g.dir.heat, dirAvgPct: g.dir.avgPct, dirLimitUp: g.dir.limitUp, leader: g.dir.leader,
+        mom5: best.mom5 ?? null,
+        altNames: scored.filter((x) => x.code !== best.code).map((x) => x.name),
+        preferT0: false,
+      });
+    }
+    let rows = short.slice(0, 5);
+    // regime 决定参与方式：cool → T+1 标「不隔夜」+ T0 池置顶；warm → 尾部 2 只 T0 备选；hot → 纯 T+1
+    if (level === 'cool') {
+      for (const r of rows) if (r.kind === 'T+1') r.preferT0 = true;
+      const t0rows = T0_POOL.slice(0, 3).map((t) => ({ code: t.code, name: t.name, kind: 'T+0', industries: ['T+0池·' + t.market], heat: null }));
+      rows = [...t0rows, ...rows].slice(0, 6);
+    } else if (level === 'warm') {
+      const t0rows = T0_POOL.slice(0, 2).map((t) => ({ code: t.code, name: t.name, kind: 'T+0', industries: ['T+0备选'], heat: null }));
+      rows = [...rows, ...t0rows].slice(0, 7);
+    }
+    const tArr = await Promise.all(rows.map((r) => trendsOne(r.code).catch(() => null)));
+    for (let i = 0; i < rows.length; i++) {
+      const r = rows[i];
+      const q = qMap.get(r.code) || {};
+      r.price = q.price ?? null;
+      r.pct = q.pct ?? null;
+      r.amountYi = q.amount != null ? +(q.amount / 1e8).toFixed(2) : null;
+      const vs = tArr[i] && tArr[i].length ? vwapSignal(tArr[i]) : { signal: '分时不可用', vwap: null, dev: null, note: '' };
+      r.signal = vs.signal;
+      r.dev = vs.dev;
+      r.vwap = vs.vwap;
+      r.signalNote = vs.note || '';
+      // 价位确认 + 压力位/支撑位（2026-11-10 价位；2026-11-13 支撑压力）
+      try {
+        const bars = await sinaDaily(r.code, 60);
+        if (bars && bars.length >= 10) {
+          r.ma10 = +(bars.slice(-10).reduce((acc, b) => acc + b.close, 0) / 10).toFixed(3);
+          r.ma10Dist = r.price ? +((r.price / r.ma10 - 1) * 100).toFixed(1) : null;
+          const sr = srLevels(bars, r.price);
+          if (sr) {
+            r.sr = sr;
+            const al = srAlert(sr);
+            if (al && !srSeen.has(r.code)) {
+              r.srAlert = al;
+              srSeen.add(r.code);
+              srCands.push({ ...r, ...al });
+            }
+          }
+        }
+      } catch { /* 可选 */ }
+      // 盘中用分时均价线；收盘后/分时不可用回退日线级（MA10 支撑）：不追=远离 MA10 6%，回踩买点=MA10
+      r.chaseMax = r.vwap ? +(r.vwap * 1.015).toFixed(3) : (r.ma10 ? +(r.ma10 * 1.06).toFixed(3) : null);
+      r.pbBuy = r.vwap ? +(r.vwap * 0.997).toFixed(3) : (r.ma10 ?? null);
+      r.pbSrc = r.vwap ? '分时均价线' : 'MA10(日线级)';
+      const bt = backtestSignalMap().get(r.signal);
+      r.win = bt ? bt.win : null;
+      r.winN = bt ? bt.n : null;
+      if ((r.signal === '低吸买' || r.signal === '突破买') && r.price > 0) pushCands.push({ ...r, side: 'buy' });
+      if ((r.signal === '高抛卖' || r.signal === '跌破卖') && r.price > 0) pushCands.push({ ...r, side: 'sell' });
+    }
+    short.length = 0;
+    short.push(...rows);
+  }
+
+  // ═══ 方案B 回踩低吸：强势后缩量回踩 MA10 的 ETF（独立清单，不看方向）═══
+  try {
+    const pool = new Map();
+    for (const m of DIR_ETF_MAP) for (const e of m.etfs) if (!pool.has(e.code)) pool.set(e.code, e.name);
+    for (const t of T0_POOL) if (!pool.has(t.code)) pool.set(t.code, t.name);
+    for (const e of DIP_EXTRA) if (!pool.has(e.code)) pool.set(e.code, e.name);
+    const codes = [...pool.keys()];
+    const arr = await Promise.all(codes.map((c) => sinaDaily(c, 40).catch(() => null)));
+    const dipRows = [];
+    for (let i = 0; i < codes.length; i++) {
+      const d = dipScan(arr[i]);
+      if (!d) continue;
+      dipRows.push({ code: codes[i], name: pool.get(codes[i]), ...d });
+    }
+    dipRows.sort((a, b) => b.dipScore - a.dipScore);
+    const top = dipRows.slice(0, 5);
+    const dq = await getQuotes(top.map((x) => x.code)).catch(() => []);
+    const qMap = new Map((dq || []).map((q) => [q.code, q]));
+    const tArr = await Promise.all(top.map((x) => trendsOne(x.code).catch(() => null)));
+    for (let i = 0; i < top.length; i++) {
+      const x = top[i];
+      const q = qMap.get(x.code) || {};
+      x.price = q.price ?? null;
+      x.pct = q.pct ?? null;
+      const vs = tArr[i] && tArr[i].length ? vwapSignal(tArr[i]) : { signal: '分时不可用', vwap: null, dev: null, note: '' };
+      x.signal = vs.signal;
+      x.dev = vs.dev;
+      x.vwap = vs.vwap;
+      x.chaseMax = x.vwap ? +(x.vwap * 1.015).toFixed(3) : (x.ma10Dist != null && x.price ? +(x.price / (1 + x.ma10Dist / 100) * 1.06).toFixed(3) : null);
+      x.pbBuy = x.vwap ? +(x.vwap * 0.997).toFixed(3) : (x.ma10Dist != null && x.price ? +(x.price / (1 + x.ma10Dist / 100)).toFixed(3) : null);
+      x.ma10 = x.ma10Dist != null && x.price ? +(x.price / (1 + x.ma10Dist / 100)).toFixed(3) : null;
+      const bt = backtestSignalMap().get('回踩低吸');
+      x.win = bt ? bt.win : null;
+      x.winN = bt ? bt.n : null;
+      // 压力位 / 支撑位（2026-11-13）
+      try {
+        const sr = srLevels(arr[i], x.price);
+        if (sr) {
+          x.sr = sr;
+          const al = srAlert(sr);
+          if (al && !srSeen.has(x.code)) {
+            x.srAlert = al;
+            srSeen.add(x.code);
+            srCands.push({ ...x, ...al });
+          }
+        }
+      } catch { /* 可选 */ }
+      if ((x.signal === '低吸买' || x.signal === '突破买') && x.price > 0) pushCands.push({ ...x, side: 'buy', kind: 'dip' });
+    }
+    dip.push(...top);
+  } catch { /* 回踩扫描失败不影响方案A */ }
+
+  // ═══ 提醒：买入 + 卖出 都推（各 45 分钟冷却，买卖各一条聚合推送）═══
+  if (live) {
+    const buys = pushCands.filter((x) => x.side === 'buy');
+    const sells = pushCands.filter((x) => x.side === 'sell');
+    if (buys.length && now - (PUSH_BUY.get('*') || 0) > 45 * 60_000) {
+      const fresh = buys.filter((r) => {
+        const t0 = PUSH_BUY.get(r.code) || 0;
+        if (now - t0 < 45 * 60_000) return false;
+        PUSH_BUY.set(r.code, now);
+        return true;
+      });
+      if (fresh.length) {
+        PUSH_BUY.set('*', now);
+        pushEtf({
+          title: '🚀 ETF买入信号 · ' + fresh[0].signal + ' ' + fresh[0].name,
+          body: fresh.map((r) => `${r.name} ${r.signal}（偏离均价 ${r.dev >= 0 ? '+' : ''}${r.dev}%）${r.signalNote}`).join(' | ')
+            + ` · 大盘${regime.label} · ${regime.mode}`,
+          priority: 'normal',
+        }).catch(() => {});
+      }
+    }
+    if (sells.length && now - (PUSH_SELL.get('*') || 0) > 45 * 60_000) {
+      const fresh = sells.filter((r) => {
+        const t0 = PUSH_SELL.get(r.code) || 0;
+        if (now - t0 < 45 * 60_000) return false;
+        PUSH_SELL.set(r.code, now);
+        return true;
+      });
+      if (fresh.length) {
+        PUSH_SELL.set('*', now);
+        pushEtf({
+          title: '📉 ETF卖出信号 · ' + fresh[0].signal + ' ' + fresh[0].name,
+          body: fresh.map((r) => `${r.name} ${r.signal}（偏离均价 ${r.dev >= 0 ? '+' : ''}${r.dev}%）${r.signalNote} · 持仓者执行高抛/减仓`).join(' | '),
+          priority: 'normal',
+        }).catch(() => {});
+      }
+    }
+
+    // 回踩到位提醒（2026-11-10 用户：回踩到合适点位再用 Bark 提醒买入）
+    const pullHits = [];
+    const chaseHits = [];
+    for (const r of [...short, ...dip]) {
+      if (!(r.price > 0) || !(r.pbBuy > 0)) continue;
+      if (r.price <= r.pbBuy * 1.005 && r.price >= r.pbBuy * 0.985 && r.signal !== '高抛卖' && r.signal !== '跌破卖') {
+        const t0 = PULL_LOG.get(r.code) || 0;
+        if (now - t0 > 2 * 3600_000) { PULL_LOG.set(r.code, now); pullHits.push(r); }
+      }
+      if (r.chaseMax && r.price > r.chaseMax) {
+        const t0 = CHASE_LOG.get(r.code) || 0;
+        if (now - t0 > 4 * 3600_000) { CHASE_LOG.set(r.code, now); chaseHits.push(r); }
+      }
+    }
+    if (pullHits.length && now - lastPullCycle > 30 * 60_000) {
+      lastPullCycle = now;
+      pushEtf({
+        title: '📥 ETF回踩到位 · ' + pullHits.slice(0, 2).map((r) => r.name).join('/'),
+        body: pullHits.slice(0, 3).map((r) => `${r.name} 回踩买点 ${r.pbBuy}（现价 ${r.price}）${r.signalNote || ''}`).join(' | ')
+          + ' · 贴近回踩买点，分时止跌后分批接',
+        priority: 'normal',
+      }).catch(() => {});
+    }
+    if (chaseHits.length && now - lastChaseCycle > 60 * 60_000) {
+      lastChaseCycle = now;
+      pushEtf({
+        title: '⚠ 已过不追价 · 等回踩',
+        body: chaseHits.slice(0, 3).map((r) => `${r.name} 现价 ${r.price} 已高于不追价 ${r.chaseMax}（高于分时均价 1.5%）· 不追，回踩买点 ${r.pbBuy} 到位再提醒`).join(' | '),
+        priority: 'low',
+      }).catch(() => {});
+    }
+
+    // 压力位 / 支撑位逼近提醒（2026-11-13）：进入 1.5% 带内按侧别聚合推送，每侧一条
+    const srHits = srCands.filter((r) => {
+      const t0 = SR_LOG.get(r.code) || 0;
+      if (now - t0 < 60 * 60_000) return false;
+      SR_LOG.set(r.code, now);
+      return true;
+    });
+    for (const side of ['support', 'pressure']) {
+      const hit = srHits.filter((r) => r.side === side).slice(0, 3);
+      if (!hit.length) continue;
+      const sup = side === 'support';
+      pushEtf({
+        title: sup ? `📥 ETF逼近支撑位 · ${hit[0].name}` : `🎯 ETF逼近压力位 · ${hit[0].name}`,
+        body: hit.map((r) => `${r.name} 现价 ${r.price} → ${sup ? '支撑' : '压力'} ${r.srName} ${r.srPrice}（${r.dist >= 0 ? '+' : ''}${r.dist}%）`).join(' | ')
+          + ` · ${sup ? '回踩到位可低吸，分时止跌后分批接' : '冲高注意兑现，别在此位追高'}`,
+        priority: 'normal',
+      }).catch(() => {});
+    }
+  }
+
+  // ═══ 存档
+
+  // ═══ 长线低估（技术面+蛋卷估值双确认，扫描结果缓存供存档/展示）═══
+  try { await scanLong(); } catch { /* 长线扫描失败不影响其他方案 */ }
+
+  // ═══ 综合选优（2026-11-10 用户目标：融合全部信号，输出「今天最可能赚钱的 ETF」排名）═══
+  // 七分量：方向强度 / 自身强度(当日+5日动量) / 时点(分时VWAP·日线回踩) / 长线低估 / 竞价确认 / 大盘环境 / 国家队护盘
+  let picks = [];
+  try {
+    const minute = await buildEtfMinute().catch(() => null);
+    const suspected = minute?.suspected || false; // 篮子放量 + 上证急跌 = 疑似国家队护盘窗口
+    // 汇总宇宙：顺势行 + 回踩行 + 长线行（去重）
+    const uni = new Map();
+    for (const r of short) uni.set(r.code, { r, src: 'short' });
+    for (const r of dip) if (!uni.has(r.code)) uni.set(r.code, { r, src: 'dip' });
+    for (const r of stateLong.slice(0, 10)) if (!uni.has(r.code)) uni.set(r.code, { r, src: 'long' });
+    // 竞价数据（当日 auction 三剑客档案里有 gap/量比）
+    const auc = auctionToday();
+    const aucMap = new Map((auc?.rows || []).map((x) => [x.code, x]));
+    // 方向 heat → 分值（Top1=25 … Top6=10）
+    const heatRank = new Map(strongDirs.map((d, i) => [d.industry, 25 - i * 3]));
+    // 支撑/压力兜底补算（2026-11-13）：short/dip 行在各自循环里已算过，但 long 行没有；
+    // 收盘后 strongDirs 为空时 short 也为空，picks 会全来自 long，这里保证每行都有 sr
+    await Promise.all([...uni.values()].map(async ({ r }) => {
+      if (r.sr) return;
+      try {
+        const bars = await sinaDaily(r.code, 60);
+        const sr = srLevels(bars, r.price);
+        if (!sr) return;
+        r.sr = sr;
+        const al = srAlert(sr);
+        if (al && !srSeen.has(r.code)) {
+          r.srAlert = al;
+          srSeen.add(r.code);
+          srCands.push({ ...r, ...al });
+        }
+      } catch { /* 可选 */ }
+    }));
+    // 护盘加分对象：疑似托底日的宽基/行业 T+1（国家队买的是宽基，行业也受益企稳）
+    for (const [code, item] of uni) {
+      const r = item.r;
+      const qExtra = aucMap.get(code) || null;
+      // ① 方向强度 0-25
+      const dirInd = (r.industries || [])[0] || null;
+      let dirScore = heatRank.get(dirInd) ?? 6;
+      if (item.src === 'dip') dirScore = Math.max(dirScore * 0.8, 10);
+      if (item.src === 'long') dirScore = 4; // 长线票不靠当日方向
+      // ② 自身强度 0-20：当日涨幅 + 5日动量
+      const pctV = Number.isFinite(qExtra?.gap) ? qExtra.gap : r.pct;
+      const mom5 = r.mom5 ?? (item.src === 'dip' ? r.mom5 : null);
+      let momScore = 0;
+      if (mom5 != null) momScore += mom5 >= 5 ? 10 : mom5 >= 2 ? 7 : mom5 > 0 ? 4 : 0;
+      if (pctV != null) momScore += pctV >= 2 ? 10 : pctV >= 0.5 ? 7 : pctV >= 0 ? 4 : 0;
+      if (item.src === 'long') momScore = Math.round((r.score / 100) * 14); // 长线用低估分折算
+      // ③ 时点 0-25：分时信号优先，缺失用日线回踩分兜底
+      let timeScore = 0;
+      if (r.signal === '低吸买') timeScore = 25;
+      else if (r.signal === '突破买') timeScore = 22;
+      else if (r.signal === '观望') timeScore = 8;
+      else if (r.signal === '高抛卖' || r.signal === '跌破卖') timeScore = 0;
+      else if (r.dipScore != null) timeScore = r.dipScore >= 70 ? 18 : r.dipScore >= 50 ? 10 : 4;
+      else if (item.src === 'long') timeScore = 6; // 长线分批无盘中时点
+      else if (r.signal === '分时不可用') timeScore = 10;
+      // ④ 长线低估 0-10
+      const estScore = r.doubleOk ? 10 : (r.score ?? 0) >= 50 ? 6 : 0;
+      // ⑤ 竞价确认 0-10（有竞价档案时）
+      let gapScore = 5;
+      if (qExtra) gapScore = qExtra.gap >= 1 && (qExtra.volRatio ?? 0) >= 1.2 ? 10 : qExtra.gap >= 0.3 ? 6 : qExtra.gap < 0 ? 0 : 4;
+      // ⑥ 大盘环境 0-10
+      const regScore = level === 'hot' ? 10 : level === 'warm' ? 7 : level === 'cool' ? 3 : 0;
+      // ⑦ 国家队护盘加分 0-10（疑似托底日：宽基/行业 T+1 加分；T0 跨境不受益）
+      const natScore = suspected && r.kind !== 'T+0' ? 10 : 0;
+      const total = Math.min(100, Math.round(dirScore + momScore + timeScore + estScore + gapScore + regScore + natScore));
+      const sellSignal = r.signal === '高抛卖' || r.signal === '跌破卖';
+      const verdict = sellSignal ? '持仓者减仓'
+        : total >= 75 ? '重点关注 · 买点已现'
+        : total >= 60 ? '候选 · 等买点确认'
+        : total >= 45 ? '观察' : '回避';
+      const mode = r.kind === 'T+0' ? 'T+0 当日了结'
+        : item.src === 'long' && r.doubleOk ? '长线分批（与短线仓分开）'
+        : level === 'cool' ? 'T+1 · 不隔夜' : 'T+1 博次日';
+      const reasonBits = [];
+      if (dirInd && heatRank.has(dirInd)) reasonBits.push(`方向【${dirInd.slice(0, 8)}】今日强势`);
+      if (mom5 != null && mom5 > 0) reasonBits.push(`5日动量 +${mom5}%`);
+      if (r.signal === '低吸买' || r.signal === '突破买') reasonBits.push(`分时${r.signal}·${r.signalNote}`);
+      if (r.dipScore != null && r.dipScore >= 50) reasonBits.push(`缩量回踩 ${r.pullback}%`);
+      if (r.doubleOk) reasonBits.push(`估值双确认(${r.dj?.eva || ''})`);
+      if (qExtra && qExtra.gap != null) reasonBits.push(`竞价 ${qExtra.gap >= 0 ? '+' : ''}${qExtra.gap}%`);
+      if (suspected && r.kind !== 'T+0') reasonBits.push('国家队疑似护盘');
+      picks.push({
+        code: r.code, name: r.name, kind: r.kind || 'T+1',
+        total,
+        parts: { dir: dirScore, mom: momScore, time: timeScore, est: estScore, gap: gapScore, reg: regScore, nat: natScore },
+        verdict, mode,
+        reason: reasonBits.join(' · ') || '—',
+        signal: r.signal ?? null, dev: r.dev ?? null, price: qExtra?.price ?? r.price ?? null,
+        src: item.src, sellSignal,
+        sr: r.sr ?? null, srAlert: r.srAlert ?? null,
+      });
+    }
+    picks.sort((a, b) => b.total - a.total);
+    // 卖出信号票压到后面（不是买点，是持仓提醒）
+    picks.sort((a, b) => (a.sellSignal ? 1 : 0) - (b.sellSignal ? 1 : 0));
+    picks = picks.slice(0, 6);
+    // 每日首推「今日最优」：09:30 后首个总分 ≥70 的 Top1，一天一次
+    const top = picks[0];
+    if (live && top && top.total >= 70 && picksPushDay !== day) {
+      picksPushDay = day;
+      pushEtf({
+        title: '🎯 今日最优 ETF · ' + top.name + '（' + top.total + '分）',
+        body: top.reason + ' · ' + top.mode + top.verdict,
+        priority: 'normal',
+      }).catch(() => {});
+    }
+  } catch (e) { console.log('[etfops] picks fail:', e.message); picks = []; }
+
+  // ═══ 存档（当日一次）+ 回填 + 统计 ═══
+  try {
+    const prev = loadArchive(day);
+    const rows = [
+      ...short.filter((r) => r.signal === '低吸买' || r.signal === '突破买' || r.signal === '高抛卖').map((r) => ({ code: r.code, name: r.name, kind: 'short', signal: r.signal, price: r.price })),
+      ...dip.map((r) => ({ code: r.code, name: r.name, kind: 'dip', signal: '回踩低吸', price: r.price, score: r.dipScore })),
+      ...stateLong.slice(0, 10).map((r) => ({ code: r.code, name: r.name, kind: 'long', signal: '低估分批', price: r.price, score: r.score })),
+      ...(picks || []).slice(0, 3).map((p) => ({ code: p.code, name: p.name, kind: 'pick', signal: '综合选优', price: p.price, score: p.total })),
+    ];
+    if (rows.length) saveArchive({ day, rows, builtAt: now, backfilled: false, prevRows: prev ? prev.rows : null });
+    backfillArchives();
+  } catch { /* 存档失败不影响页面 */ }
+
+  const out = {
+    day,
+    updatedAt: now,
+    regime,
+    strongDirs,
+    short,
+    dip,
+    long: longRowsOut(),
+    backtest: backtestStats(),
+    picks,
+    allRank: await etfAllRank().catch(() => []),
+    watch: watchToday(),
+    auction3: auctionToday(),
+    note: '信号/评分为经验与技术规则，非收益保证。T+0 跨境品种注意溢价/汇率风险，QDII 高溢价不追。交易请在券商 APP 执行。',
+  };
+  lastBuild = { at: now, data: out };
+  return out;
+}
+
+// ── 明日观察单（2026-11-10 用户需求：每天收盘后复盘，给 2~3 只明日观察 ETF + 方案）──
+// 选取：①顺势票（heat 最高方向的组内最佳）②回踩低吸票（dipScore 最高）③长线双确认票，合计 2~3 只
+// 每只写明日预案（高开/平开/低开怎么办）+ 仓位口径。文件幂等：一天一次，15:05 后由调度器触发。
+let watchPushDay = '';
+export async function buildTomorrowWatch(state, force = false) {
+  const day = shDay();
+  const f = path.join(ARCHIVE_DIR, 'watch-' + day + '.json');
+  if (!force && fs.existsSync(f)) {
+    const saved = JSON.parse(fs.readFileSync(f, 'utf8'));
+    if (watchPushDay !== day) { watchPushDay = day; pushWatch(saved); }
+    return saved;
+  }
+  const d = lastBuild.data && lastBuild.data.day === day ? lastBuild.data : await buildEtfops(state, { force: true }).catch(() => null);
+  if (!d) return null;
+  const rows = [];
+  const s0 = (d.short || []).filter((r) => r.heat != null)[0] || (d.short || [])[0];
+  if (s0 && rows.length < 3) rows.push({
+    code: s0.code, name: s0.name, type: '顺势跟强',
+    reason: `今日强势方向（heat ${s0.heat} · 行业涨 ${s0.dirAvgPct ?? '—'}% · 龙头 ${s0.leader || '—'}）`,
+    plan: '明日高开>1%：不追，等回踩分时均价线出现「低吸买」再接；平开/微低开：出现「低吸买」信号执行；跌破均价线 1% 放弃',
+    pos: '单只 ≤2 成',
+  });
+  const d0 = (d.dip || [])[0];
+  if (d0 && d0.dipScore >= 60 && rows.length < 3 && !(s0 && s0.code === d0.code)) rows.push({
+    code: d0.code, name: d0.name, type: '回踩低吸',
+    reason: `5日动量 +${d0.mom5}% · 缩量回踩 ${d0.pullback}% · MA10 上方 ${d0.ma10Dist}%（低吸分 ${d0.dipScore}）`,
+    plan: '明日继续缩量回踩且不破 MA10(-1%)、分时止跌 → 「低吸买」执行；放量破位放弃',
+    pos: '单只 ≤1.5 成',
+  });
+  const l0 = (d.long || []).find((r) => r.doubleOk && r.score >= 70);
+  if (l0 && rows.length < 3) rows.push({
+    code: l0.code, name: l0.name, type: '长线分批',
+    reason: `低估分 ${l0.score}（双确认：60日回撤 ${l0.drawdown}% + 估值 ${l0.dj?.eva || '—'}）`,
+    plan: '明日不看盘口，按计划分批 1/3；越跌越买（同票累计 ≤1 成封顶）',
+    pos: '单只 ≤1 成',
+  });
+  const out = { day, rows, note: '预案为计划，竞价/分时信号确认后才执行；明日 9:25 会推「竞价三剑客」复核' };
+  fs.mkdirSync(ARCHIVE_DIR, { recursive: true });
+  fs.writeFileSync(f, JSON.stringify(out));
+  if (rows.length && watchPushDay !== day) {
+    watchPushDay = day;
+    pushWatch(out);
+  }
+  return out;
+}
+
+function pushWatch(watch) {
+  if (!watch.rows?.length) return;
+  pushEtf({
+    title: '📋 ETF明日观察单 ' + watch.rows.length + ' 只',
+    body: watch.rows.map((r, i) => `${i + 1}.${r.name}（${r.type}）${r.plan.split('；')[0]}`).join(' | ')
+      + ' · 详见 ETF作战页',
+    priority: 'normal',
+  }).catch(() => {});
+}
+
+// ── 竞价三剑客（2026-11-10 用户需求：9:25 竞价定稿后按竞价选三只 ETF）──
+// 候选 = 顺势表候选池 + T0 流动品种；竞价口径 = auction_end 阶段 quotes.pct（集合竞价确定涨幅）+ volRatio
+let auctionPushDay = '';
+export async function auctionPick3(state) {
+  const day = shDay();
+  const f = path.join(ARCHIVE_DIR, 'auction-' + day + '.json');
+  if (fs.existsSync(f)) return JSON.parse(fs.readFileSync(f, 'utf8'));
+  const d = lastBuild.data || await buildEtfops(state).catch(() => null);
+  const cand = [];
+  for (const r of d?.short || []) if (!cand.includes(r.code)) cand.push(r.code);
+  for (const t of T0_POOL.slice(0, 3)) if (!cand.includes(t.code)) cand.push(t.code);
+  if (cand.length < 3) return null;
+  const quotes = await getQuotes(cand).catch(() => []);
+  const rows = (quotes || [])
+    .map((q) => ({ code: q.code, name: q.name || q.code, gap: q.pct, volRatio: q.volRatio ?? null, price: q.price }))
+    .filter((r) => r.gap != null)
+    .sort((a, b) => ((b.gap || 0) * 0.7 + (b.volRatio || 1) * 0.3) - ((a.gap || 0) * 0.7 + (a.volRatio || 1) * 0.3))
+    .slice(0, 3);
+  if (rows.length < 2) return null;
+  const planOf = (gap) => gap > 2 ? '高开不追，等回踩分时均价线出现低吸买再接'
+    : gap >= 0.3 ? '顺势参与，突破买/低吸买信号执行'
+    : '低开只做回踩低吸或放弃';
+  const out = { day, rows: rows.map((r, i) => ({ ...r, rank: i + 1, plan: planOf(r.gap) })), builtAt: Date.now() };
+  fs.writeFileSync(f, JSON.stringify(out));
+  if (auctionPushDay !== day) {
+    auctionPushDay = day;
+    pushEtf({
+      title: '🎯 ETF竞价三剑客 · ' + rows.map((r) => r.name).join('/'),
+      body: rows.map((r) => `${r.name} ${r.gap >= 0 ? '+' : ''}${r.gap}%${r.volRatio ? ' 量比' + r.volRatio : ''} → ${r.plan}`).join(' | '),
+      priority: 'normal',
+    }).catch(() => {});
+  }
+  return out;
+}
+
+export function watchToday() {
+  try { return JSON.parse(fs.readFileSync(path.join(ARCHIVE_DIR, 'watch-' + shDay() + '.json'), 'utf8')); } catch { return null; }
+}
+export function auctionToday() {
+  try { return JSON.parse(fs.readFileSync(path.join(ARCHIVE_DIR, 'auction-' + shDay() + '.json'), 'utf8')); } catch { return null; }
+}
+
+// 长线计算抽成惰性段（复用 buildEtfops 内部数据管线，简化：长线池独立扫描）
+function longRowsArchive() {
+  return stateLong.slice(0, 10).map((r) => ({ code: r.code, name: r.name, kind: 'long', signal: '低估分批', price: r.price, score: r.score }));
+}
+function longRowsOut() {
+  return stateLong.slice(0, 10);
+}
+let stateLong = [];
+
+// 重构：buildEtfops 内长线段改为填充 stateLong —— 在上方 return 前调用 scanLong
+export async function scanLong() {
+  const pool = new Map();
+  for (const m of DIR_ETF_MAP) for (const e of m.etfs) if (!pool.has(e.code)) pool.set(e.code, e.name);
+  for (const t of T0_POOL) if (!pool.has(t.code)) pool.set(t.code, t.name);
+  const djCache = getDanjuan();
+  const djMap = new Map((djCache.items || []).map((x) => [x.name, x]));
+  const codes = [...pool.keys()];
+  const arr = await Promise.all(codes.map((c) => sinaDaily(c, 90).catch(() => null)));
+  const out = [];
+  for (let i = 0; i < codes.length; i++) {
+    const bars = arr[i];
+    if (!bars || bars.length < 25) continue;
+    const name = pool.get(codes[i]);
+    const dj = (DJ_NAME_MAP[codes[i]] && djMap.get(DJ_NAME_MAP[codes[i]])) || null;
+    const t = techScore(bars, dj);
+    if (!t || !t.suggestion) continue;
+    out.push({ code: codes[i], name, ...t, price: bars.at(-1).close });
+  }
+  out.sort((a, b) => b.score - a.score);
+  stateLong = out;
+  return out;
+}
+
+// ── 自选盯盘 · 竞价可买判定（2026-11-10 用户：自选票竞价若可买推送提醒）──
+// 时点：auction_end（9:25-9:30 竞价定稿）评估一次/天。判定口径 = 复盘页作战卡竞价情景的同款规则：
+//   连板票：高开2~5%+量比>3+金额>2000万=竞价直买；5~7%+量比>3=强一致加码；低开=放弃
+//   非连板：高开≥2% 放量=突破参与；平开=等9:40站均价线；低开≤2%=等MA5企稳低吸；低开>2%=不看
+let watchAuctionDay = '';
+export async function buildWatchAuctionAlert(state) {
+  const day = shDay();
+  if (watchAuctionDay === day) return null;
+  const phase = state?.tick?.phase || '';
+  if (phase !== 'auction_end') return null;
+  const picks = (getUser()?.picks || []).filter((c) => /^\d{6}$/.test(c));
+  if (!picks.length) return null;
+  watchAuctionDay = day;
+  const [plans, quotes] = await Promise.all([
+    buildPlansWithTimeout(picks, state).catch(() => []),
+    getQuotes(picks).catch(() => []),
+  ]);
+  const pMap = new Map((plans || []).map((p) => [p.code, p]));
+  const qMap = new Map((quotes || []).map((q) => [q.code, q]));
+  const rows = [];
+  for (const code of picks) {
+    const p = pMap.get(code);
+    const q = qMap.get(code);
+    if (!p) continue;
+    const gap = q?.pct ?? null;
+    const vr = q?.volRatio ?? null;
+    const amt = q?.amount ?? null;
+    const lianban = p.lianban || 0;
+    let verdict = '观望', act = '';
+    if (lianban) {
+      if (gap > 7) { verdict = '放弃'; act = '一字/超高开买不进，不挂单'; }
+      else if (gap >= 5) { verdict = vr > 3 ? '✓ 强一致加码' : '观望'; act = vr > 3 ? '竞价量比>3，开盘持仓/加码' : '强一致持有为主，不追价'; }
+      else if (gap >= 2) { verdict = (vr > 3 && amt > 2000e4) ? '✓ 竞价直买' : '观望'; act = (vr > 3 && amt > 2000e4) ? '弱转强确认：量比+金额达标，开盘直接参与' : '量比不足，等 9:40 站上分时均价线再上'; }
+      else if (gap >= 0) { verdict = '观望'; act = '不及预期：开盘观察承接 10 分钟'; }
+      else { verdict = '放弃'; act = '低开强转弱，当日放弃接力'; }
+    } else {
+      if (gap >= 2) { verdict = '✓ 突破参与'; act = '放量半路参与，跌破分时均价线止损'; }
+      else if (Math.abs(gap) <= 1) { verdict = '观望'; act = '9:40 前不预测：放量上攻站上分时均价线再跟'; }
+      else if (gap >= -2) { verdict = '低吸'; act = `等回踩 MA5(${p.ma5 || '-'}) 缩量企稳（不创分时新低）低吸；破 MA10 放弃`; }
+      else { verdict = '放弃'; act = '弱势当日不看'; }
+    }
+    rows.push({ code, name: p.name || code, gap: gap != null ? +gap.toFixed(2) : null, volRatio: vr, amountYi: amt != null ? +(amt / 1e8).toFixed(2) : null, verdict, act, stop: p.stop || '', position: p.position || '' });
+  }
+  const buyable = rows.filter((r) => r.verdict.includes('✓'));
+  const out = { day, rows, buyableCount: buyable.length, generatedAt: Date.now() };
+  try { fs.mkdirSync(ARCHIVE_DIR, { recursive: true }); fs.writeFileSync(path.join(ARCHIVE_DIR, 'watch-auction-' + day + '.json'), JSON.stringify(out)); } catch { /* 忽略 */ }
+  if (buyable.length) {
+    pushEtf({
+      title: '⚔️ 自选竞价可买 ' + buyable.length + ' 只 · ' + buyable.map((r) => r.name).slice(0, 2).join('/'),
+      body: rows.map((r) => `${r.name} ${r.gap >= 0 ? '+' : ''}${r.gap}% → ${r.verdict}`).join(' | ')
+        + ' · 按作战卡执行，注意止损',
+      priority: 'normal',
+    }).catch(() => {});
+  }
+  return out;
+}

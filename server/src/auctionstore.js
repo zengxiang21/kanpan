@@ -10,12 +10,20 @@ function fileOf(date) {
   return path.join(DIR, `${date}.json`);
 }
 
-export function saveAuctionSnapshot(date, payload) {
+export function saveAuctionSnapshot(date, payload, overwrite = false) {
   try {
     if (!/^\d{8}$/.test(date)) return false;
+    // 终极防线（2026-11-13 凌晨实测：无 phase 门控的调用者把 preview 档写进存档）：
+    // preview=非竞价时段扫描（gap=昨日涨幅/实时涨幅"模拟高开"），落盘就冒充 9:25 定稿，
+    // 还会污染 auctionEnergy 的近5日量能中位数基准（预演档 amount 是全天成交额）。永远不落盘。
+    if (payload && payload.mode === 'preview') {
+      console.warn('[auction] 拒绝落盘 preview 档（非竞价时段扫描结果）');
+      return false;
+    }
     fs.mkdirSync(DIR, { recursive: true });
     const f = fileOf(date);
-    if (fs.existsSync(f)) return false; // 每日定稿一次，不覆盖
+    // 竞价中（9:15-9:25）允许覆盖（渐进存档，金额随时间累积）；9:25 定稿后不覆盖
+    if (!overwrite && fs.existsSync(f)) return false;
     fs.writeFileSync(f, JSON.stringify(payload));
     console.log('[auction] 竞价快照已定稿', date, '·', payload.rows?.length, '只');
     return true;

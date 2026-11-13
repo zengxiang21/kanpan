@@ -1,8 +1,9 @@
 // ---------- E1 复盘深度：题材生命周期 / 炸板归因 / 明日主线推演 ----------
+import { buildVolRatioMap, volMetricOf, volFields } from './volmetrics.js';
 
 // 题材生命周期：按"涨停家数 + 最高板 + 平均连板 + 炸板数 + 龙头是否断板"判定
 // 每个题材独立判定，而不是全市场一个阶段——这才是复盘要看的"哪个方向在哪个阶段"
-function themeLifecycle(zt, zb, prevZt) {
+export function themeLifecycle(zt, zb, prevZt) {
   const prevSet = new Set((prevZt || []).map((z) => z.code));
   const byInd = new Map();
   const ensure = (k) => {
@@ -100,7 +101,7 @@ function zhaAttribution(zb, zt) {
 }
 
 // 明日主线推演：连板梯队 × 舆论词频 × 板块资金 三维交叉验证
-function mainlineForecast(themes, lifecycle, sentimentThemes, sectors, t) {
+export function mainlineForecast(themes, lifecycle, sentimentThemes, sectors, t, sectorLife) {
   const scores = new Map();
   const bump = (name, pts, why) => {
     if (!name) return;
@@ -142,9 +143,41 @@ function mainlineForecast(themes, lifecycle, sentimentThemes, sectors, t) {
   const solid = ranked.filter((r) => ztIndustries.has(r.direction));
   const hype = ranked.filter((r) => !ztIndustries.has(r.direction));
 
+  // 5) 反包候选：近期持续活跃（连续上涨）但今日缩量回踩的板块，博弈明日反包
+  //    数据来源：sectorLife.__full（全市场板块历史，含今日回踩的板块，而非仅 TOP25 上涨榜）
+  const reboundCandidates = [];
+  const full = sectorLife && sectorLife.__full;
+  if (full && sectors && sectors.length) {
+    const boardMap = new Map(sectors.map((s) => [s.name, s]));
+    for (const [name, info] of Object.entries(full)) {
+      if (info.risingDays < 2) continue;               // 必须近期持续上涨（资金持续聚焦）
+      const board = boardMap.get(name);
+      if (!board || board.pct == null) continue;
+      const todayPct = board.pct;
+      if (todayPct >= 0) continue;                     // 今日未回踩，不纳入反包候选
+      // 缩量：今日成交额 < 近几日均量（老存档无 amount 则标记 unknown）
+      let volShrink = 'unknown';
+      const amts = (info.amounts || []).filter((a) => a && a.amount != null).map((a) => a.amount);
+      if (amts.length >= 2) {
+        const priorAmt = amts.slice(0, -1);
+        const avg = priorAmt.reduce((a, b) => a + b, 0) / priorAmt.length;
+        volShrink = board.amount != null && avg > 0 ? (board.amount < avg ? true : false) : 'unknown';
+      }
+      const reasons = [
+        `近期连续 ${info.risingDays} 天上涨（持续活跃）`,
+        `今日回踩 ${todayPct.toFixed(1)}%`,
+      ];
+      reasons.push(volShrink === true ? '量能较近期萎缩（缩量回踩）' : volShrink === false ? '量能未明显萎缩' : '量能数据不足（新跟踪）');
+      const score = info.risingDays * 5 + (volShrink === true ? 8 : 0) - Math.min(6, Math.abs(todayPct));
+      reboundCandidates.push({ direction: name, risingDays: info.risingDays, todayPct: +todayPct.toFixed(2), volShrink, score: Math.round(score), reasons });
+    }
+  }
+  reboundCandidates.sort((a, b) => b.score - a.score);
+
   return {
     mainlines: solid.slice(0, 5),
     watchOnly: hype.slice(0, 5),
+    reboundCandidates: reboundCandidates.slice(0, 5),
     note: solid.length
       ? `主线 = 有涨停梯队支撑的方向；"仅观察" = 只有舆论/涨幅、无涨停接力，不动手`
       : '今日无 2 板以上梯队，明日以观察为主',
@@ -161,6 +194,7 @@ import { getQuotes } from './em.js';
 import { marketPhase } from './state.js';
 import { cycleStage } from './emotion.js';
 import { buildLeaderPool } from './leaderpool.js';
+import { buildSectorLifecycle } from './sectorlife.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DIR = path.join(__dirname, '..', 'data', 'review');
@@ -169,7 +203,7 @@ const DIR = path.join(__dirname, '..', 'data', 'review');
 // ---------- 明日应对方案（综合 情绪周期 + 龙头分层 + 题材生命周期 + 炸板归因 + 主线推演）----------
 // 原实现是一维文字列表，各模块各说一句，没综合判断，也没有失败预案。
 // 现在输出结构化方案：环境定性 → 方向 → 标的 → 失败预案 → 风控红线。
-function buildTomorrowPlan({ t, stage, stageDesc, lifecycle, zhaAttr, forecast, leaders, themes }) {
+function buildTomorrowPlan({ t, stage, stageDesc, lifecycle, zhaAttr, forecast, leaders, themes, volCtx }) {
   const env = t.env;
   const st = leaders?.stats || {};
   const chiefBroken = !!st.chiefBroken;
@@ -177,7 +211,13 @@ function buildTomorrowPlan({ t, stage, stageDesc, lifecycle, zhaAttr, forecast, 
   const gapThemes = st.gapThemes || [];
 
   // ========== 一、环境定性：今天到底能不能出手 ==========
+  // 理由只保留最有信息量的 3 条（其余数据在方向/标的分区已有，不重复堆砌）
   const reasons = [];
+  if (chiefBroken || stage === '退潮' || stage === '冰点') {
+    reasons.push(heightChange < 0
+      ? `高度下降 ${Math.abs(heightChange)} 板 + 龙头断板 = 退潮确认，等新周期启动信号`
+      : '高度真空 + 龙头断板 = 退潮确认，等新周期启动信号');
+  }
   if (env) reasons.push(`开仓评分 ${env.total}（${env.label}）`);
   reasons.push(`情绪周期【${stage}】：${stageDesc}`);
   if (heightChange !== 0) {
@@ -191,7 +231,6 @@ function buildTomorrowPlan({ t, stage, stageDesc, lifecycle, zhaAttr, forecast, 
   let level, action;
   if (chiefBroken || stage === '退潮' || stage === '冰点' || (env && env.total < 30)) {
     level = 'freeze'; action = '空仓观望';
-    if (chiefBroken) reasons.push('高度真空 + 龙头断板 = 退潮确认，等新周期启动信号');
   } else if (env && env.total >= 75 && (stage === '发酵' || stage === '高潮')) {
     level = 'hot'; action = '重仓出击';
   } else if (env && env.total >= 50) {
@@ -199,6 +238,7 @@ function buildTomorrowPlan({ t, stage, stageDesc, lifecycle, zhaAttr, forecast, 
   } else {
     level = 'cool'; action = '只看低吸';
   }
+  const topReasons = reasons.slice(0, 3);
 
   // ========== 二、方向：做哪个题材、回避哪个 ==========
   const go = forecast.mainlines.slice(0, 3).map((m) => ({
@@ -214,15 +254,23 @@ function buildTomorrowPlan({ t, stage, stageDesc, lifecycle, zhaAttr, forecast, 
   }
   const avoid = [...avoidMap.values()].slice(0, 5);
   const watch = forecast.watchOnly.slice(0, 5).map((m) => ({ direction: m.direction, score: m.score }));
+  // 反包候选：持续活跃后今日缩量回踩，博弈明日反包
+  const rebound = (forecast.reboundCandidates || []).slice(0, 4).map((m) => ({
+    direction: m.direction, risingDays: m.risingDays, todayPct: m.todayPct,
+    volShrink: m.volShrink, score: m.score, reasons: m.reasons,
+  }));
 
   // ========== 三、标的：具体做哪几只票（来自龙头分层）==========
   const targets = [];
+  const vf = (code) => volFields(volMetricOf(code, volCtx || {}), null);
   const kawci = leaders?.chief?.find((c) => c.isKawci);
   if (kawci) {
     targets.push({
       code: kawci.code, name: kawci.name, role: '卡位龙',
       lianban: kawci.lianban, quality: kawci.quality, industry: kawci.industry,
       sealRatio: kawci.sealRatio, nextDay: kawci.nextDay,
+      brief: kawci.nextDay?.text || '竞价高开带量可参与，冲高不封兑现',
+      ...vf(kawci.code),
       why: `全场最高 ${kawci.lianban} 板中质量分最高（${kawci.quality}），同高度竞争胜出者`,
     });
   }
@@ -232,6 +280,8 @@ function buildTomorrowPlan({ t, stage, stageDesc, lifecycle, zhaAttr, forecast, 
       code: c.code, name: c.name, role: '总龙头（并列）',
       lianban: c.lianban, quality: c.quality, industry: c.industry,
       sealRatio: c.sealRatio, nextDay: c.nextDay,
+      brief: c.nextDay?.text || '备选：卡位龙强势才考虑',
+      ...vf(c.code),
       why: `${c.lianban} 板但质量分 ${c.quality}${c.sealRatio != null ? `（封流比 ${c.sealRatio}%）` : ''}，弱于卡位龙，只作备选`,
     });
   }
@@ -240,6 +290,8 @@ function buildTomorrowPlan({ t, stage, stageDesc, lifecycle, zhaAttr, forecast, 
       code: s.code, name: s.name, role: '龙二（接力候选）',
       lianban: s.lianban, quality: s.quality, industry: s.industry,
       sealRatio: s.sealRatio, nextDay: s.nextDay,
+      brief: s.nextDay?.text || '总龙头断板时的接力候选',
+      ...vf(s.code),
       why: '主线内第二高度，总龙头断板时的接力候选',
     });
   }
@@ -257,6 +309,8 @@ function buildTomorrowPlan({ t, stage, stageDesc, lifecycle, zhaAttr, forecast, 
         lianban: 1, quality: null, industry: lc.industry,
         sealRatio: null,
         nextDay: { level: 'chase', text: '低位首板套利：竞价高开带量可上，冲高不封兑现一半' },
+        brief: '竞价高开带量可上，冲高不封兑现一半',
+        ...vf(pool[0].code),
         why: `${lc.industry} 处于${lc.phase}，低位首板吃板块溢价，确定性较高的套利板`,
       });
     }
@@ -321,8 +375,8 @@ function buildTomorrowPlan({ t, stage, stageDesc, lifecycle, zhaAttr, forecast, 
   ];
 
   return {
-    verdict: { level, action, reasons },
-    directions: { go, avoid, watch },
+    verdict: { level, action, reasons: topReasons },
+    directions: { go, avoid, watch, rebound },
     targets: targets.slice(0, 6),
     contingency,
     risk,
@@ -332,6 +386,7 @@ function buildTomorrowPlan({ t, stage, stageDesc, lifecycle, zhaAttr, forecast, 
       `→ 明日定性：${action}`,
       ...(go.length ? [`· 主线方向：${go.map((g) => g.direction).join('、')}`] : []),
       ...(avoid.length ? [`· 回避方向：${avoid.map((a) => a.industry).join('、')}`] : []),
+      ...(rebound.length ? [`· 反包候选：${rebound.map((r) => r.direction).join('、')}（持续活跃后今日缩量回踩，博弈明日反包）`] : []),
       ...risk,
     ],
   };
@@ -378,6 +433,7 @@ export function buildReview(state, phase) {
   const watchTomorrow = {
     fangliang: (base?.fangliang || []).slice(0, 6),
     huita: (base?.huita || []).slice(0, 6),
+    maClimb: (base?.maClimb || []).slice(0, 6),
     reflow: reflow.slice(0, 6),
   };
 
@@ -391,11 +447,14 @@ export function buildReview(state, phase) {
   const lifecycle = themeLifecycle(pools.zt || [], pools.zb || [], pools.prevZt || []);
   const zhaAttr = zhaAttribution(pools.zb || [], pools.zt || []);
   // 舆论词频 / 板块涨幅由 state 缓存提供（scheduler 周期性刷新），无数据时自动跳过
+  // 板块生命周期（全市场历史，含回踩板块）用于明日主线推演的反包候选
+  const sectorLife = buildSectorLifecycle();
   const forecast = mainlineForecast(
     themes, lifecycle,
     state.sentiment?.themes || null,
     state.sectors || null,
     t,
+    sectorLife,
   );
 
   // ---------- 明日应对方案：综合龙头分层 + 题材生命周期 + 炸板归因 + 主线推演 ----------
@@ -403,6 +462,7 @@ export function buildReview(state, phase) {
   const leaders = buildLeaderPool(pools, state.tradingDay, false);
   const tomorrowPlan = buildTomorrowPlan({
     t, stage, stageDesc, lifecycle, zhaAttr, forecast, leaders, themes,
+    volCtx: { volMap: buildVolRatioMap(state), sweepMap: new Map((state?.marketSweep?.rows || []).map((r) => [r.code, r])) },
   });
   const strategy = tomorrowPlan.text;
 
@@ -431,21 +491,26 @@ export function buildReview(state, phase) {
 // 收盘后自动落盘（每个交易日一次）
 export function saveReviewIfNeeded(state, phase) {
   try {
-    if (phase !== 'closed') return;
+    if (phase !== 'closed') return null;
     const { ymd, minutes, dow } = (() => {
       const fmt = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false, weekday: 'short' });
       const p = Object.fromEntries(fmt.formatToParts(new Date()).filter((x) => x.type !== 'literal').map((x) => [x.type, x.value]));
       const dowMap = { Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 };
       return { ymd: `${p.year}${p.month}${p.day}`, minutes: Number(p.hour) * 60 + Number(p.minute), dow: dowMap[p.weekday] };
     })();
-    if (dow === 0 || dow === 6 || minutes < 905) return;
+    if (dow === 0 || dow === 6 || minutes < 905) return null;
     fs.mkdirSync(DIR, { recursive: true });
     const file = path.join(DIR, `${ymd}.json`);
-    if (fs.existsSync(file)) return;
+    if (fs.existsSync(file)) return null;
     const review = buildReview(state, phase);
-    if (!review.emotion.ztCount && !review.market.indices.length) return;
-    fs.writeFileSync(file, JSON.stringify(review));
-    console.log('[review] 已生成收盘复盘', ymd);
+    if (!review.emotion.ztCount && !review.market.indices.length) return null;
+    // P0-B：15:05 这份一次写入、不再覆盖的存档，就是 T+1 盘前唯一可信的「T-1 定稿复盘」。
+    // 打上 final 标记，供 reviewfinal.js 识别；wx 保证并发下也不会被二次覆盖。
+    const final = { ...review, final: true, finalizedAt: Date.now(), finalSource: 'auto-1505' };
+    fs.writeFileSync(file, JSON.stringify(final), { flag: 'wx' });
+    console.log('[review] 已生成收盘定稿复盘', ymd);
+    // 返回明日应对档位，供调度层推手机（2026-11-06 复盘定稿推送）
+    return review.tomorrowPlan?.verdict?.action || '已生成';
   } catch (e) {
     console.error('[review]', e.message);
   }

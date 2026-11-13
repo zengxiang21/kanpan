@@ -25,6 +25,11 @@ function comment(t) {
 export default function EmotionPanel({ tick, pools, onOpenStock }) {
   if (!tick) return <div className="empty">连接行情服务中…</div>;
   const t = tick;
+  const td = t.tradingDay;
+  const upd = t.updatedAt;
+  const bjToday = new Date().toLocaleDateString('sv-SE', { timeZone: 'Asia/Shanghai' }).replace(/-/g, '');
+  const notLive = !td || td !== bjToday;
+  const updStr = upd ? new Date(upd).toLocaleTimeString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false }) : '';
   const zt = [...(pools?.zt || [])].sort((a, b) => (b.lianban || 1) - (a.lianban || 1));
   const ladder = zt.slice(0, 8);
 
@@ -33,7 +38,16 @@ export default function EmotionPanel({ tick, pools, onOpenStock }) {
   const maxV = Math.max(1, ...keys.map((k) => dist[k]));
 
   return (
-    <div className="emotion">
+      <div className="emotion">
+      <div className={`data-stamp ${notLive ? 'stale' : ''}`}>
+        📅 数据 {td || '-'}{notLive ? ' · 收盘快照（非实时）' : ''} · 更新 {updStr || '-'}
+        {!notLive && upd && Date.now() - upd > 30 * 60_000 ? ` · 已 ${Math.round((Date.now() - upd) / 60000)} 分钟未刷新` : ''}
+      </div>
+      {tick.iceAlert && (
+        <div className={`hint ${tick.iceAlert.level === 'extreme' ? 'warm-hint' : ''}`} style={{ fontSize: 13, marginBottom: 10, fontWeight: 600 }}>
+          {tick.iceAlert.level === 'extreme' ? '🧊' : '❄'} {tick.iceAlert.msg}
+        </div>
+      )}
       <div className="cards">
         <div className="card">
           <div className="k">开仓环境</div>
@@ -59,6 +73,13 @@ export default function EmotionPanel({ tick, pools, onOpenStock }) {
           <div className="note">平 {fmtInt(t.flat)}</div>
         </div>
         <div className="card">
+          <div className="k">ARMS 市场宽度</div>
+          <div className={`v ${t.arms == null ? '' : t.arms < 0.7 ? 'up' : t.arms > 1.3 ? 'down' : ''}`}>
+            {t.arms != null ? t.arms.toFixed(2) : '-'}
+          </div>
+          <div className="note">{t.armsInfo || '待全市场扫描'}</div>
+        </div>
+        <div className="card">
           <div className="k">两市成交额</div>
           <div className="v">{fmtAmount(t.amount2m)}</div>
           <div className="note">
@@ -67,6 +88,51 @@ export default function EmotionPanel({ tick, pools, onOpenStock }) {
             ) : '昨日基准待收盘生成'}
           </div>
         </div>
+        <div className="card">
+          <div className="k">黄线 / 白线</div>
+          <div className="v">
+            <span className={t.yellowLine >= 0 ? 'up' : 'down'}>{t.yellowLine != null ? (t.yellowLine > 0 ? '+' : '') + t.yellowLine + '%' : '-'}</span>
+            <small className="muted" style={{ fontSize: 13 }}> / </small>
+            <span className={t.whiteLine >= 0 ? 'up' : 'down'}>{t.whiteLine != null ? (t.whiteLine > 0 ? '+' : '') + t.whiteLine + '%' : '-'}</span>
+          </div>
+          <div className="note">
+            {t.yellowLine != null && t.whiteLine != null
+              ? t.yellowLine > t.whiteLine
+                ? '黄线在上：小盘/超短票活跃，赚钱效应在散户端'
+                : '白线在上：权重护盘，小票赚指数不赚钱，慎追'
+              : '等全市场快照（交易时段）'}
+          </div>
+        </div>
+      </div>
+
+      {/* 情绪周期六阶段位置条 */}
+      <div className="panel" style={{ marginBottom: 12 }}>
+        <h3>情绪周期位置<span className="page-tag">超短总纲 · 决定今天怎么打</span></h3>
+        {(() => {
+          const ORDER = ['冰点', '启动', '震荡', '发酵', '高潮', '分歧', '退潮'];
+          const cur = t.cycleStage || '震荡';
+          const idx = ORDER.indexOf(cur);
+          return (
+            <>
+              <div style={{ display: 'flex', gap: 3, marginTop: 4 }}>
+                {ORDER.map((sg, i) => (
+                  <div key={sg} style={{
+                    flex: 1, textAlign: 'center', padding: '6px 1px', borderRadius: 6,
+                    fontSize: 12, fontWeight: i === idx ? 700 : 400,
+                    background: i === idx ? 'var(--accent)' : 'var(--panel2)',
+                    color: i === idx ? '#0d1117' : 'var(--muted)',
+                    border: `1px solid ${i === idx ? 'var(--accent)' : 'var(--border)'}`,
+                  }}>{sg}</div>
+                ))}
+              </div>
+              <div style={{ marginTop: 8, fontSize: 14, fontWeight: 700 }} className={idx <= 1 ? 'down' : idx >= 5 ? 'up' : ''}>
+                当前：{cur}
+              </div>
+              <div className="note" style={{ marginTop: 2 }}>判定：{t.cycleDesc || ''}</div>
+              <div className="note">打法：{t.cyclePlaybook || ''}</div>
+            </>
+          );
+        })()}
       </div>
 
       {t.jinji && t.jinji.length > 0 && (

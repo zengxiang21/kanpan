@@ -2,6 +2,7 @@
 // 视觉沿用涨停天梯的 stock-chip + lb 徽章，保持全站一致
 import { useEffect, useState } from 'react';
 import { api, CLOUD } from '../lib/api.js';
+import { devTag, ydTitle } from '../lib/yidong.js';
 
 // 进出状态 → 小号彩字标签（11px，与 .tag-hot / .dir-tag 同级）
 const STATUS = {
@@ -27,6 +28,7 @@ function LeaderChip({ s, onOpenStock }) {
         <span className={`lb ${s.lianban >= 3 ? 'lb-high' : ''}`}>{s.lianban}板</span>
         {s.isKawci && <em className="lp-tag lp-t-kawci">卡位</em>}
       </b>
+      {(() => { const dv = devTag(s); return dv ? <em className={`yd-badge ${dv.cls}`} title="10日累计涨幅实算（偏离值口径）：≥100% 触发严重异动停牌核查 · 混板绕异动的票靠这个抓">⚠{dv.text}</em> : null; })()}
       <small>
         {s.industry || '其他'}
         {s.sealFund > 0 ? ` · 封单 ${s.sealFund}亿` : ''}
@@ -183,6 +185,7 @@ export default function LeadersPage({ onOpenStock }) {
                       {i > 0 && <span className="muted"> · </span>}
                       <span className="name-link" onClick={() => onOpenStock?.(s.code, s.name)}>{s.name}</span>
                       <span className="muted">{s.lianban}板</span>
+                      {(() => { const dv = devTag(s); return dv ? <em className={`yd-badge ${dv.cls}`}>⚠{dv.text}</em> : null; })()}
                     </span>
                   ))}
                   {(b.gaps || []).length > 0 && (
@@ -233,6 +236,7 @@ export default function LeadersPage({ onOpenStock }) {
                 <tr key={d.code} className={d.wasTop ? 'row-today' : ''}>
                   <td className="name">
                     <span className="name-link" onClick={() => onOpenStock?.(d.code, d.name)}>{d.name}</span>
+                    {(() => { const dv = devTag(d); return dv ? <em className={`yd-badge ${dv.cls}`} style={{ marginLeft: 5 }}>⚠{dv.text}</em> : null; })()}
                     {d.wasTop && <em className="lp-tag lp-t-gap" style={{ marginLeft: 5 }}>高度真空</em>}
                   </td>
                   <td className="muted">{d.industry}</td>

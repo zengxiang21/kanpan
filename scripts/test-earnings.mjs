@@ -1,5 +1,5 @@
 ﻿// 美股财报日历推算单测（离线，不联网，数据取自 SEC EDGAR 实测）
-import { forecast } from '../server/src/earnings.js?u=1';
+import { forecast, COMPANIES } from '../server/src/earnings.js?u=1';
 
 let pass = 0, fail = 0;
 const ok = (cond, msg) => { if (cond) { pass++; console.log('  ok   ' + msg); } else { fail++; console.log('  FAIL ' + msg); } };
@@ -81,6 +81,15 @@ console.log('[8] windowEnd 恒 >= date 且落在财季末之后');
   for (const [name, dates, fye] of [['NVDA',NVDA,'0131'],['AAPL',AAPL,'0926'],['AVGO',AVGO,'1101'],['AMD',AMD,'1226'],['TSLA',TSLA,'1231']]) {
     const f = forecast(dates, fye, TODAY);
     ok(f.windowEnd >= f.nextDate && f.windowEnd > f.windowStart, name + ' 区间自洽 ' + f.windowStart + '~' + f.windowEnd);
+  }
+}
+
+console.log('[9] 盯点与双路径影响必须齐全（用户要的「是否不及预期、影响啥」）');
+{
+  for (const c of COMPANIES) {
+    ok(typeof c.watch === 'string' && c.watch.length >= 4, c.ticker + ' 有 watch 盯点');
+    ok(typeof c.beat === 'string' && c.beat.length >= 4, c.ticker + ' 有 beat 超预期影响');
+    ok(typeof c.miss === 'string' && c.miss.length >= 4, c.ticker + ' 有 miss 不及预期影响');
   }
 }
 

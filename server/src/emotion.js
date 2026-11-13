@@ -62,8 +62,52 @@ export function cycleStage({ ztCount = 0, dtCount = 0, zhaRate = null, maxLianba
   return { stage, desc: STAGE_DESC[stage], playbook: PLAYBOOK[stage] };
 }
 
+/**
+ * 情绪温度计（0-100）：把「今天超短好不好做」量化成一个分数
+ * 五维加权：涨停家数(30) + 赚钱效应即昨日溢价(25) + 封板质量(15) + 空间高度(15) + 市场宽度(15)
+ * 分数只做横向（自己历史）比较用，配合每日百分位走势看位置
+ */
+export function emotionScore({ ztCount = 0, zhaRate = null, maxLianban = 0, premium = null, advancers = 0, decliners = 0 }) {
+  const prem = premium ? premium.avg : null;
+  const zt = Number(ztCount) || 0;
+  const lb = Number(maxLianban) || 0;
+  const zr = zhaRate == null ? null : Number(zhaRate);
+  // 1) 涨停家数 30：60 家满分
+  const s1 = Math.max(0, Math.min(30, (zt / 60) * 30));
+  // 2) 赚钱效应 25：昨日涨停溢价 -3% ~ +3% 映射到 0~25
+  const s2 = prem == null ? 12.5 : Math.max(0, Math.min(25, ((prem + 3) / 6) * 25));
+  // 3) 封板质量 15：炸板率 0% 满分，60% 零分
+  const s3 = zr == null ? 7.5 : Math.max(0, (1 - zr / 0.6)) * 15;
+  // 4) 空间高度 15：5 板满分
+  const s4 = Math.max(0, Math.min(15, (lb / 5) * 15));
+  // 5) 市场宽度 15：上涨占比 20%~80% 映射到 0~15
+  const tot = (Number(advancers) || 0) + (Number(decliners) || 0);
+  const s5 = tot > 0 ? Math.max(0, Math.min(15, ((advancers / tot - 0.2) / 0.6) * 15)) : 7.5;
+  return Math.round(s1 + s2 + s3 + s4 + s5);
+}
+
 // 兼容旧调用方：返回 [stage, desc] 二元组
 export function cycleStagePair(o) {
   const { stage, desc } = cycleStage(o);
   return [stage, desc];
+}
+
+/**
+ * ARMS（TRIN）市场宽度解读
+ *
+ * ARMS =（上涨家数 / 下跌家数）÷（上涨成交额 / 下跌成交额）
+ * - < 0.7：上涨家数占比明显高于成交额占比，量能配合上涨，市场内在动能强 → 短线环境积极
+ * - 0.7 ~ 1.0：多方略占优
+ * - 1.0 ~ 1.3：多空均衡偏弱
+ * - > 1.3：成交额向下跌股集中，跌时吸金，亏钱效应扩散 → 控仓观望
+ *
+ * @param {number|null} arms
+ * @returns {string|null} 一句话解读；无数据返回 null
+ */
+export function armsLabel(arms) {
+  if (arms == null || !Number.isFinite(arms)) return null;
+  if (arms < 0.7) return '量能配合上涨，可积极';
+  if (arms < 1.0) return '多方略占优';
+  if (arms <= 1.3) return '多空均衡偏弱';
+  return '下跌吸金，控仓观望';
 }

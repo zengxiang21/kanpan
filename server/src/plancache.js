@@ -4,7 +4,7 @@ import { industryOf } from './industries.js';
 import { buildPlans } from './review.js';
 import { getEarningsForecast } from './em.js';
 
-let planCache = null;       // { plans, autoFrom, at }
+let planCache = null;       // { plans, autoFrom, scan, at }
 let planBusy = false;
 
 export function getPlanCache() {
@@ -40,6 +40,7 @@ export async function buildAutoPlans(state) {
   for (let i = 0; i < Math.min(2, reflow.length); i++) push(reflow[i].code, 32 - i * 8, i === 0 ? '龙头回流预期' : '龙头回流(次选)');
   for (let i = 0; i < Math.min(2, scan.fangliang.length); i++) push(scan.fangliang[i].code, 28 - i * 6, i === 0 ? '底部放量' : '底部放量(次选)');
   if (scan.huita[0]) push(scan.huita[0].code, 26, '缩量回踩');
+  if (scan.maClimb[0]) push(scan.maClimb[0].code, 24, '沿着均线小阳');
 
   cands.sort((a, b) => (b.base + b.boost) - (a.base + a.boost));
   const seen = new Set();
@@ -51,7 +52,8 @@ export async function buildAutoPlans(state) {
   const codes = [...seen];
   const plans = await buildPlans(codes, state);
   for (const p of plans) { const m = autoFrom.find((x) => x.code === p.code); if (m) p.from = m.from; }
-  return { plans, autoFrom };
+  // 2026-11-12 修：把 scan 一并返回（此前 refreshPlanCache 引用本函数局部变量 scan → ReferenceError，缓存永远写不进）
+  return { plans, autoFrom, scan };
 }
 
 // 供调度器调用：带 15 秒硬超时（挂起只会丢一轮，绝不拖累接口）

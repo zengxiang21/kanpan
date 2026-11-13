@@ -6,6 +6,10 @@ import { fileURLToPath } from 'node:url';
 import { state, marketPhase, runSweep, refreshPools, refreshTick } from '../server/src/state.js';
 import { buildReview, saveReviewIfNeeded } from '../server/src/review.js';
 import { scanAll, reflowScan, auctionScan } from '../server/src/scan.js';
+import { getDecisionByDate } from '../server/src/decisionlog.js';
+import { getElectionOutlook } from '../server/src/election.js';
+import { getFearGreedAll } from '../server/src/fng.js';
+import { getSectorLogByDate, predictRotation } from '../server/src/sectorlog.js';
 import { getGlobal, getUSStocks, getSentiment, getSectorBoard, getNews, getLHBCodes } from '../server/src/em.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -38,11 +42,19 @@ async function main() {
     auction = { mode: 'preview', rows: [], directions: [], note: '' };
   }
 
+  // 板块轮动快照（10 分钟一档）+ 预测
+  const sectorLog = getSectorLogByDate(state.tradingDay);
+  const sectorThemes = {};
+  for (const z of state.pools?.zt || []) if (z.industry) sectorThemes[z.industry] = (sectorThemes[z.industry] || 0) + 1;
   const data = {
     generatedAt: Date.now(),
     phase,
     tradingDay: state.tradingDay,
     snapshot: { tick: state.tick, pools: state.pools },
+    decision: getDecisionByDate(state.tradingDay) || { snapshots: [] },
+    election: getElectionOutlook(),
+    sectorlog: { snapshots: sectorLog?.snapshots || [], predict: predictRotation(sectorLog?.snapshots || [], sectorThemes) },
+    fng: await getFearGreedAll(state).catch(() => null),
     review,
     scan: { ...scanBase, reflow },
     auction,

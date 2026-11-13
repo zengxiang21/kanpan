@@ -61,6 +61,9 @@ console.log('[2] 手机端表格改为横向滚动，不能逐字断行（曾经
   ok(/\.tbl\s*\{\s*min-width:\s*max-content/.test(mobileBlock), '.tbl 用 min-width:max-content 按内容展开');
   // 长文案列仍然要能换行
   ok(/\.reasons-cell,\s*\.plan-action,\s*\.case-plain\s*\{[^}]*white-space:\s*normal\s*!important/.test(mobileBlock), '长文案列仍允许换行');
+  // reasons-cell 还要有最小列宽：否则 5 列 nowrap 表格会把它挤到 ~48px，中文逐字竖排
+  // （实测「明日关注」命中点列一字一行完全不可读）。给 110px 下限后表格自然超过面板宽度，交给 .panel 横滚。
+  ok(/\.reasons-cell\s*\{[^}]*min-width:\s*1\d\dpx/.test(mobileBlock), 'reasons-cell 手机端有最小列宽（防竖排一字一行）');
 }
 
 console.log('[3] 全局兜底');
@@ -90,7 +93,7 @@ console.log('[5] .reasons-cell 有上限（原来只有 min-width，长文案无
 console.log('[6] 防御性规则：万一再有人写 inline width');
 {
   ok(/\.tbl td\[style\*="width"\][\s\S]{0,80}width:\s*auto\s*!important/.test(mobileBlock), 'inline width 被强制转 auto');
-  ok(!/\.tbl td\[style\*="width"\][^}]*max-width/.test(mobileBlock), '不同时覆盖 max-width（否则放宽合理列宽上限）');
+  ok(/\.tbl td\[style\*="max-width"\][^}]*max-width:\s*none/.test(mobileBlock), '手机端解除 inline max-width（nowrap 下内容溢出会画到相邻列——用户截图「财报公司名叠在日期上」的根因）');
 }
 
 console.log('[7] 长文案容器可换行');
@@ -114,48 +117,54 @@ console.log('[8] 构建产物同步（若存在 dist）');
   }
 }
 
-console.log('[9] 顶部 tab 栏与横滑体验（用户先反馈「不好滑动」，再要求「不在底部」）');
+console.log('[9] 顶部栏 + 底部固定 TabBar（2026-11-06 换方案：一级入口移到底部，顶栏不再横滑）');
 {
-  // 菜单栏已从底部移到顶部：底部会挡住内容、横滑也容易和系统手势冲突
-  ok(/\.sidebar\s*\{[^}]*top:\s*0/.test(mobileBlock), '菜单栏固定在顶部');
+  // 顶栏：固定在顶部、高度用 --bar-h，分隔线是下边框
+  ok(/\.sidebar\s*\{[^}]*position:\s*fixed/.test(mobileBlock), '菜单栏固定顶部');
+  ok(/\.sidebar\s*\{[^}]*top:\s*0/.test(mobileBlock), '菜单栏 top:0');
   ok(!/\.sidebar\s*\{[^}]*bottom:\s*0/.test(mobileBlock), '不再固定底部');
-  ok(/\.sidebar\s*\{[^}]*border-bottom:/.test(mobileBlock), '分隔线改为下边框（顶部栏在内容上方）');
-  ok(!/\.sidebar\s*\{[^}]*border-top:/.test(mobileBlock), '不再用上边框');
-  // 内容区留白方向要从底部避让改成顶部避让
-  ok(/\.content\s*\{\s*padding:\s*calc\(var\(--bar-h\)/.test(mobileBlock), '内容顶部留白用 --bar-h 计算');
+  ok(/\.sidebar\s*\{[^}]*border-bottom/.test(mobileBlock), '分隔线改为下边框（顶部栏在内容上方）');
+  ok(!/\.sidebar\s*\{[^}]*border-top/.test(mobileBlock), '不再用上边框');
+  // 顶栏横滑菜单整体退场（用户反馈「顶部的标签页不好滑动」）
+  ok(/\.menu\s*\{\s*display:\s*none\s*!important/.test(mobileBlock), '顶栏横滑菜单整体隐藏');
+  // 内容区留白与栏高同源
+  ok(/\.content\s*\{[^}]*padding:\s*calc\(var\(--bar-h\)/.test(mobileBlock), '内容顶部留白用 --bar-h 计算');
   ok(!/\.content\s*\{[^}]*padding:[^}]*120px/.test(mobileBlock), '不再留 120px 底部避让');
-  // 表头吸顶必须避开菜单栏，否则被 tab 压住
-  ok(/\.tbl th\s*\{\s*top:\s*var\(--bar-h\)/.test(mobileBlock), '表头吸顶用 --bar-h（与栏高同源）');
-  // 三处必须同源：栏高、内容留白、表头 top 不能各写死，否则字体行高变化就压住/留缝
+  // 表头手机端必须 static 化：.panel 是横滚容器，sticky top:48px 会把 th 从自然位置
+  // 下压 48px，不透明表头背景直接盖住第一行数据——2026-11-06 用户反馈「明日关注
+  // 第一行手机看不到」的根因（实测 th.top 5389 vs 首行 row.top 5368，差 48px）
+  ok(/\.tbl th\s*\{[^}]*position:\s*static/.test(mobileBlock), '手机端 th 取消吸顶（position: static）');
+  ok(!/\.tbl th\s*\{[^}]*top:\s*var\(--bar-h\)/.test(mobileBlock), 'th 不再用 --bar-h 做吸顶偏移（下压盖住第一行）');
+  // 三处必须同源：栏高、内容留白、表格阈值都引用变量，不写死
   ok(/:root\s*\{\s*--bar-h:\s*\d+px/.test(mobileBlock), '定义了 --bar-h 变量');
+  ok(/:root\s*\{[^}]*--tabbar-h:\s*\d+px/.test(mobileBlock), '定义了 --tabbar-h 变量');
   ok(/\.sidebar\s*\{[^}]*height:\s*var\(--bar-h\)/.test(mobileBlock), '栏高用 --bar-h（固定高度，消除竞态）');
-  ok(!/\.tbl th\s*\{\s*top:\s*\d+px/.test(mobileBlock), '表头 top 不再写死 px');
+  ok(!/\.tbl th\s*\{[^}]*top:\s*\d+px/.test(mobileBlock), '表头 top 不再写死 px');
   ok(!/\.content\s*\{[^}]*padding:\s*\d+px\s+10px/.test(mobileBlock), '内容 padding-top 不再写死 px');
 
-  // ---- 以下为横滑体验（上一轮修复，需保持） ----
-  ok(!/\.sidebar\s*\{[^}]*overflow-x:\s*auto/.test(mobileBlock), '.sidebar 自身不再横滚（否则 logo/状态栏被拖走）');
-  ok(/\.menu\s*\{[^}]*flex:\s*1/.test(mobileBlock), '.menu 占满剩余宽度');
-  ok(/\.menu\s*\{[^}]*min-width:\s*0/.test(mobileBlock), '.menu min-width:0——否则 flex 子项不收缩、根本滚不起来');
-  ok(/\.menu\s*\{[^}]*overflow-x:\s*auto/.test(mobileBlock), '横滚落在 .menu 上');
-  ok(/-webkit-overflow-scrolling:\s*touch/.test(mobileBlock), 'iOS 惯性滚动');
+  // ---- 底部固定 TabBar（6 个一级入口） ----
+  ok(/\.mobile-tabbar\s*\{[^}]*position:\s*fixed/.test(mobileBlock), '底部 TabBar 固定定位');
+  ok(/\.mobile-tabbar\s*\{[^}]*bottom:\s*0/.test(mobileBlock), 'TabBar 在底部');
+  ok(/\.mobile-tabbar\s*\{[^}]*height:\s*calc\(var\(--tabbar-h\)/.test(mobileBlock), 'TabBar 高度用 --tabbar-h（含 iOS 安全区）');
+  ok(/\.mtab\s*\{[^}]*flex:\s*1\s*1\s*0/.test(mobileBlock), 'TabBar 格子均分宽度');
+  ok(/\.mtab\.active\s*\{/.test(mobileBlock), '当前 tab 高亮');
+  // 完整模式：底栏变「☰ 全部功能」+ 底部抽屉（18 项菜单竖排点选）
+  ok(/\.mtab-wide\s*\{/.test(mobileBlock), '完整模式底栏是宽按钮');
+  ok(/\.mobile-drawer\s*\{[^}]*max-height:\s*72vh/.test(mobileBlock), '完整模式菜单用底部抽屉');
+  ok(/\.mobile-drawer-mask\s*\{[^}]*position:\s*fixed/.test(mobileBlock), '抽屉遮罩 fixed 全屏');
+  // 浮层统一抬升避开 TabBar（铃铛/打板速览/吐司/提醒面板）——规则在媒体块末尾单独声明，断言取全量 css
+  ok(/\.alert-bell\s*\{[^}]*bottom:\s*calc\(var\(--tabbar-h\)/.test(css), '铃铛浮层抬升避开 TabBar（独立规则）');
+  ok(/\.ban-float\s*\{[^}]*bottom:\s*calc\(var\(--tabbar-h\)/.test(css), '打板速览浮层抬升避开 TabBar（独立规则）');
+  ok(/\.ban-float-panel\s*\{[^}]*bottom:\s*calc\(var\(--tabbar-h\)/.test(css), '打板面板抬升避开 TabBar');
+  ok(/\.alert-panel\s*\{[^}]*bottom:\s*calc\(var\(--tabbar-h\)/.test(css), '提醒面板抬升避开 TabBar');
+  ok(/\.alert-toast\s*\{[^}]*bottom:\s*calc\(var\(--tabbar-h\)/.test(css), '吐司抬升避开 TabBar');
+  // （alert-panel / alert-toast / ban-float-panel 的抬升已在上面逐条断言）
+  // 防横滑误触返回手势（换方案后保留）
   ok(/overscroll-behavior-x:\s*contain/.test(mobileBlock), '防止横滑触发浏览器返回手势');
-  ok(/scroll-snap-type:\s*x proximity/.test(mobileBlock), '滑动吸附');
-  ok(/\.menu-item\s*\{[^}]*scroll-snap-align:\s*center/.test(mobileBlock), 'tab 参与吸附对齐');
-  ok(/scrollbar-width:\s*none/.test(mobileBlock), '隐藏滚动条');
-  ok(/\.menu::-webkit-scrollbar\s*\{\s*display:\s*none/.test(mobileBlock), 'WebKit 也隐藏滚动条');
-  // 视觉提示：没有它用户不知道能横滑
-  ok(/\.sidebar::before,[\s\S]{0,80}\.sidebar::after\s*\{/.test(mobileBlock), '有两侧渐隐遮罩');
-  ok(/\.sidebar::before\s*\{[^}]*linear-gradient/.test(mobileBlock), '左侧渐变');
-  ok(/\.sidebar::after\s*\{[^}]*linear-gradient/.test(mobileBlock), '右侧渐变');
-  ok(/\.sidebar::(before|after),\s*\.sidebar::(before|after)\s*\{[^}]*pointer-events:\s*none/.test(mobileBlock), '遮罩不挡点击');
-  // 状态栏必须固定
-  ok(/\.sidebar-foot\s*\{[^}]*flex:\s*none/.test(mobileBlock), 'sidebar-foot 不参与横滑');
-
-  // ---- 右侧固定区要瘦身，把宽度让给可横滑菜单（用户反馈「滑动条太小，右侧固定的太多」）----
-  ok(/\.sidebar-foot\s*\.day,[\s\S]{0,40}\.sidebar-foot\s*\.fallback-badge\s*\{\s*display:\s*none/.test(mobileBlock), '手机端隐藏日期与备源角标（二者页面另有展示，却白占约90px）');
+  // 顶栏腾出空间后，日期与备源角标恢复显示
+  ok(/\.sidebar-foot\s*\.day,[\s\S]{0,60}\.sidebar-foot\s*\.fallback-badge\s*\{\s*display:\s*inline/.test(mobileBlock), '恢复显示日期与备源角标');
   ok(!/\.sidebar-foot\s*\.ts\s*\{\s*display:\s*none/.test(mobileBlock), '保留时间（数据新鲜度是关键信息）');
-  ok(!/\.sidebar-foot\s*\.phase\s*\{\s*display:\s*none/.test(mobileBlock), '保留交易阶段');
-  ok(/\.brand\s*\.logo\s*\{\s*width:\s*2\dpx/.test(mobileBlock), 'logo 缩小，让位菜单');
+  ok(/\.brand\s*\.logo\s*\{[^}]*width:\s*2\dpx/.test(mobileBlock), 'logo 缩小成图标');
 }
 
 console.log('[10] 状态灯样式（此前 .dot/.ts/.phase/.day/.fallback-badge 完全无样式定义）');

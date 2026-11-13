@@ -8,10 +8,20 @@ import { fmtPct as fPct } from '../lib/format.js';
 export default function StockDetail({ code, name, onBack, onWatch }) {
   const [q, setQ] = useState(null);
   const [peers, setPeers] = useState(null);
+  const [yd, setYd] = useState(null);
   const [tab, setTab] = useState('minute');
 
   useEffect(() => {
     fetch('/api/peers?code=' + code).then((r) => r.json()).then((d) => !d.error && setPeers(d)).catch(() => {});
+  }, [code]);
+
+  // 异动画像（2026-11-08 跨模块标注：距核查空间/触发价/监管期）
+  useEffect(() => {
+    setYd(null);
+    const load = () => fetch('/api/yidong/stock?code=' + code).then((r) => r.json()).then((d) => !d.error && setYd(d)).catch(() => {});
+    load();
+    const t = setInterval(load, 30_000);
+    return () => clearInterval(t);
   }, [code]);
 
   useEffect(() => {
@@ -47,6 +57,38 @@ export default function StockDetail({ code, name, onBack, onWatch }) {
           <div className="card"><div className="k">量比</div><div className="v">{q.volRatio ?? '-'}</div><div className="note">换手 {q.turnover != null ? q.turnover.toFixed(2) + '%' : '-'}</div></div>
           <div className="card"><div className="k">成交额</div><div className="v">{fmtAmount(q.amount)}</div><div className="note">流通市值 {fmtCap(q.floatCap)}</div></div>
           <div className="card"><div className="k">行业</div><div className="v small-v">{q.industry || '-'}</div></div>
+        </div>
+      )}
+
+      {/* 异动空间（2026-11-08 参考同花顺：双规则线 + 触发价 + 监管期） */}
+      {yd && (yd.dev10 != null || yd.dev30 != null || yd.monitor) && (
+        <div className="panel" style={{ marginBottom: 12, borderColor: yd.trigGain != null && yd.trigGain <= 15 ? 'rgba(248,81,73,.5)' : 'var(--border)' }}>
+          <h3>⚠ 异动空间<span className="page-tag">10日+100% / 30日+200% 双规则线 · 偏离值≈涨幅保守口径</span></h3>
+          <div className="cards">
+            <div className="card">
+              <div className="k">距触发涨幅</div>
+              <div className="v" style={{ fontSize: 20, color: yd.trigGain != null && yd.trigGain <= 8 ? 'var(--down)' : yd.trigGain != null && yd.trigGain <= 15 ? '#f0883e' : undefined }}>
+                {yd.trigGain != null ? `再涨${yd.trigGain}%` : yd.triggered ? '已触发' : '—'}
+              </div>
+              <div className="note">{yd.trigRule || '未逼近任一规则线'}</div>
+            </div>
+            <div className="card">
+              <div className="k">触发价</div>
+              <div className="v">{yd.trigPrice ?? '—'}</div>
+              <div className="note">现价 {fmtPrice(q?.price)}</div>
+            </div>
+            <div className="card">
+              <div className="k">10日 / 30日累计</div>
+              <div className="v small-v">{yd.dev10 != null ? yd.dev10 + '%' : '—'} / {yd.dev30 != null ? yd.dev30 + '%' : '—'}</div>
+              <div className="note">≥100% / ≥200% 触发严重异动</div>
+            </div>
+          </div>
+          {yd.monitor && (
+            <div className="hint" style={{ borderLeft: '3px solid var(--down)', paddingLeft: 8 }}>
+              ⛔ 监管期：{yd.monitor.start} → {yd.monitor.end}{yd.monitor.manual ? '（交易所公告）' : '（自算口径）'}{yd.monitor.note ? ' · ' + yd.monitor.note : ''}
+            </div>
+          )}
+          {yd.tag && <div className="hint">跨模块标注：{yd.tag.label}（出现于竞价/天梯/龙头分层等页面时同款徽标）</div>}
         </div>
       )}
 

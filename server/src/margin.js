@@ -24,6 +24,82 @@ const HEADERS_EM = { Referer: 'https://data.eastmoney.com', 'User-Agent': 'Mozil
 const SUMMARY_API = 'https://datacenter-web.eastmoney.com/api/data/v1/get?reportName=RPTA_RZRQ_LSHJ';
 const DETAIL_API = 'https://datacenter-web.eastmoney.com/api/data/v1/get?reportName=RPTA_WEB_RZRQ_GGMX';
 
+// ---------- 历史极值与「距极值距离」（抄底/逃顶刻度） ----------
+// 为什么要全量历史：日常汇总只拉 600 日（约 2.4 年），2015 杠杆牛顶（水位 4.7%）、
+// 2019 历史最低（0.711 万亿 / 1.9%）都不在窗口内，不拉全量就回答不了
+// 「距离历史顶/底还有多远」。东财该报表单页上限 800 行，5 页覆盖 2010-05 至今。
+// 极值只在创新高/新低时才变，模块级缓存 6 小时，避免每次请求都拉 5 页。
+const EXTREMES_CACHE = { at: 0, data: null };
+const EXTREMES_TTL = 6 * 3600 * 1000;
+
+async function fetchLongHistory() {
+  const out = [];
+  for (let pn = 1; pn <= 5; pn++) {
+    const url = `${SUMMARY_API}&columns=ALL&pageNumber=${pn}&pageSize=800&sortColumns=dim_date&sortTypes=-1&source=WEB&client=WEB`;
+    const r = await getJson(url);
+    const rows = r?.result?.data || [];
+    if (!rows.length) break;
+    out.push(...rows);
+  }
+  return out;
+}
+
+/** 有序数组的百分位：v 小于其中多少比例的值（0-100） */
+function pctOfSorted(sorted, v) {
+  let lo = 0, hi = sorted.length;
+  while (lo < hi) { const mid = (lo + hi) >> 1; if (sorted[mid] < v) lo = mid + 1; else hi = mid; }
+  return +((lo / sorted.length) * 100).toFixed(1);
+}
+
+function computeExtremes(allRows) {
+  // 只取 2015 年至今：2010-2014 是业务起步期（余额从 6 亿爬到万亿级，
+  // 最低点永远是起步那天，「距底」没有意义）。2015 至今覆盖完整的现代周期——
+  // 2015 杠杆泡沫(水位 4.7%) → 股灾 → 2018 熊市 → 2019-02 历史底(0.711 万亿/1.9%)
+  // → 2024 两轮流动性危机 → 2026-06 绝对值顶(3.01 万亿)，顶和底都有真实参照。
+  const rows = allRows.filter((x) => String(x.DIM_DATE).slice(0, 4) >= '2015');
+  if (!rows.length) return null;
+  let balMax = rows[0], balMin = rows[0], ratioMax = rows[0], ratioMin = rows[0];
+  for (const x of rows) {
+    if (Number(x.RZYE) > Number(balMax.RZYE)) balMax = x;
+    if (Number(x.RZYE) < Number(balMin.RZYE)) balMin = x;
+    if (Number(x.RZYEZB) > Number(ratioMax.RZYEZB)) ratioMax = x;
+    if (Number(x.RZYEZB) < Number(ratioMin.RZYEZB)) ratioMin = x;
+  }
+  const yi = (v) => +(v / 1e8).toFixed(0);
+  // 全量水位排序数组：给「每日百分位」做二分查找用（不下发给前端）
+  const ratioSorted = rows.map((x) => Number(x.RZYEZB)).filter(Number.isFinite).sort((a, b) => a - b);
+
+  return {
+    windowStart: String(rows[rows.length - 1].DIM_DATE).slice(0, 10),
+    windowEnd: String(rows[0].DIM_DATE).slice(0, 10),
+    samples: rows.length,
+    ratioSorted,
+    // 每个交易日（2015 至今全量）的水位百分位——「所有日期占的百分位」
+    ratioPctTrend: rows
+      .slice()
+      .reverse()
+      .map((x) => [String(x.DIM_DATE).slice(0, 10), pctOfSorted(ratioSorted, Number(x.RZYEZB))]),
+    balanceMax: { yi: yi(Number(balMax.RZYE)), date: String(balMax.DIM_DATE).slice(0, 10) },
+    balanceMin: { yi: yi(Number(balMin.RZYE)), date: String(balMin.DIM_DATE).slice(0, 10) },
+    ratioMax: { value: +Number(ratioMax.RZYEZB).toFixed(3), date: String(ratioMax.DIM_DATE).slice(0, 10) },
+    ratioMin: { value: +Number(ratioMin.RZYEZB).toFixed(3), date: String(ratioMin.DIM_DATE).slice(0, 10) },
+  };
+}
+
+/** 取历史极值（带 6 小时缓存；拉取失败返回 null，不影响主流程） */
+async function getExtremes() {
+  if (EXTREMES_CACHE.data && Date.now() - EXTREMES_CACHE.at < EXTREMES_TTL) return EXTREMES_CACHE.data;
+  try {
+    const rows = await fetchLongHistory();
+    const ex = computeExtremes(rows);
+    if (ex) { EXTREMES_CACHE.data = ex; EXTREMES_CACHE.at = Date.now(); }
+    return ex;
+  } catch (e) {
+    console.warn('[margin] 极值全量拉取失败', e.message);
+    return EXTREMES_CACHE.data;
+  }
+}
+
 // 经验阈值（可按实盘感受调整）
 const HIGH_LEVERAGE_PCT = 5;   // 个股融资余额占流通比超过此值视为高杠杆筹码
 const MARGIN_CALL_RATIO = 130; // 常见维持担保比例平仓线（%）
@@ -83,12 +159,26 @@ export async function buildMarginSummary(pages = 30) {
   const chg5d = last5.length > 1 && last5[0].RZYE
     ? +(((balance - last5[0].RZYE) / last5[0].RZYE) * 100).toFixed(2)
     : null;
+  // 区间高点与当前回撤（判断去杠杆深度的核心：历史顶 2026-06-25 3.01 万亿，
+  // 2015 年那轮从 2.267 万亿缩到 0.904 万亿、回撤 60% 才是深度出清）
+  const peakRow = data.reduce((a, b) => (Number(b.RZYE) > Number(a.RZYE) ? b : a), data[0]);
+  const peak = Number(peakRow.RZYE);
+  const peakDate = String(peakRow.DIM_DATE).slice(0, 10);
+  const drawdownPct = peak > 0 ? +(((balance - peak) / peak) * 100).toFixed(1) : null;
+
   // 连续净买入为负的天数（去杠杆持续性）
   let negStreak = 0;
   for (let i = data.length - 1; i >= 0; i--) {
     if (Number(data[i].RZJME) < 0) negStreak++;
     else break;
   }
+
+  // 杠杆资金活跃度与做空水位（RZMRE/RZCHE/RQYE/RZRQYE 东财汇总本就返回，之前未 surfaced）
+  const yi = (v) => +(v / 1e8).toFixed(0);
+  const buy = Number(latest.RZMRE) || 0;    // 融资买入额
+  const repay = Number(latest.RZCHE) || 0;  // 融资偿还额
+  const shortBal = Number(latest.RQYE) || 0; // 融券余额
+  const total = Number(latest.RZRQYE) || 0;  // 两融余额总额
 
   return {
     date: String(latest.DIM_DATE).slice(0, 10),
@@ -105,6 +195,60 @@ export async function buildMarginSummary(pages = 30) {
     level: levelOf(pctOf(ratioSeries, ratio)),
     chg5d,
     negStreak,
+    // 融资买入/偿还（杠杆资金活跃度）
+    buyYi: yi(buy),
+    buy5dYi: yi(Number(latest.RZMRE5D) || 0),
+    buy10dYi: yi(Number(latest.RZMRE10D) || 0),
+    repayYi: yi(repay),
+    buyRepayRatio: buy > 0 ? +(repay / buy).toFixed(2) : null,
+    // 融券（做空水位）与两融总额
+    shortBalYi: yi(shortBal),
+    shortBalPct: total > 0 ? +((shortBal / total) * 100).toFixed(2) : null,
+    totalYi: yi(total),
+    // 多日累计净买入（去杠杆加速/减速）
+    netBuy3dYi: yi(Number(latest.RZJME3D) || 0),
+    netBuy5dYi: yi(Number(latest.RZJME5D) || 0),
+    netBuy10dYi: yi(Number(latest.RZJME10D) || 0),
+    peak,
+    peakYi: yi(peak),
+    peakDate,
+    drawdownPct,
+    // 距历史极值（2010 至今全量）的距离：抄底/逃顶的核心刻度
+    extremes: await (async () => {
+      const ex = await getExtremes();
+      if (!ex) return null;
+      const { ratioSorted, ratioPctTrend, ...rest } = ex; // ratioSorted 大数组不下发；百分位序列下发
+      const balYi = +(balance / 1e8).toFixed(0);
+      const span = ex.ratioMax.value - ex.ratioMin.value;
+      return {
+        ...rest,
+        ratioPctTrend: ratioPctTrend || [],
+        ratioPosition: span > 0 ? +(((ratio - ex.ratioMin.value) / span) * 100).toFixed(1) : null,
+        distToTop: {
+          yi: +(ex.balanceMax.yi - balYi).toFixed(0),
+          pct: ex.balanceMax.yi > 0 ? +(((balYi - ex.balanceMax.yi) / ex.balanceMax.yi) * 100).toFixed(1) : null,
+          pp: +(ex.ratioMax.value - ratio).toFixed(2),
+        },
+        distToBottom: {
+          yi: +(balYi - ex.balanceMin.yi).toFixed(0),
+          pct: ex.balanceMin.yi > 0 ? +(((balYi - ex.balanceMin.yi) / ex.balanceMin.yi) * 100).toFixed(1) : null,
+          pp: +(ratio - ex.ratioMin.value).toFixed(2),
+        },
+      };
+    })(),
+    buyTrend: data.slice(-60).map((x) => [String(x.DIM_DATE).slice(0, 10), yi(Number(x.RZMRE) || 0)]),
+    // 近 20 日融资买入额均值：非交易时段判断「杠杆资金活跃度」的基准（T+1 可得）
+    buy20dYi: (() => {
+      const w = data.slice(-20).map((x) => Number(x.RZMRE)).filter(Number.isFinite);
+      return w.length ? +(w.reduce((a2, b2) => a2 + b2, 0) / w.length / 1e8).toFixed(0) : null;
+    })(),
+    buyVs20dPct: (() => {
+      const w = data.slice(-20).map((x) => Number(x.RZMRE)).filter(Number.isFinite);
+      if (!w.length || buy <= 0) return null;
+      const avg = w.reduce((a2, b2) => a2 + b2, 0) / w.length;
+      return +(((buy - avg) / avg) * 100).toFixed(1);
+    })(),
+    shortTrend: data.slice(-60).map((x) => [String(x.DIM_DATE).slice(0, 10), yi(Number(x.RQYE) || 0)]),
     samples: data.length,
     trend: data.slice(-120).map((x) => [String(x.DIM_DATE).slice(0, 10), +(Number(x.RZYE) / 1e8).toFixed(0)]),
     ratioTrend: data.slice(-120).map((x) => [String(x.DIM_DATE).slice(0, 10), +Number(x.RZYEZB).toFixed(3)]),
@@ -119,7 +263,7 @@ export async function buildMarginSummary(pages = 30) {
  * @param {Array} quotes 当日行情 [{code,name,pct,price}]，可为空
  */
 export async function buildMarginHeavy(date, quotes = [], topN = 30) {
-  const n = Number.isFinite(Number(topN)) && Number(topN) > 0 ? Math.min(100, Math.floor(Number(topN))) : 30;
+  const n = Number.isFinite(Number(topN)) && Number(topN) > 0 ? Math.min(500, Math.floor(Number(topN))) : 30;
   const quoteList = (quotes && quotes.length) ? quotes : [];
 
   // 东财两融明细是 T+1，请求「今天」通常没数据；最多往前找 5 个自然日
@@ -154,12 +298,30 @@ export async function buildMarginHeavy(date, quotes = [], topN = 30) {
       else if (heavy && pct <= -3) pressure = 'high';
       else if (pct <= -7) pressure = 'watch';
     }
-    // 粗算再跌多少会触及 130% 平仓线：融资余额占流通比 zb% 意味着
-    // 若股价相对「买入均价」跌到 (130/100)/zb 的比例就触线。这里用 zb 近似，
-    // 只能表达量级，不用于精确判断（已在模块注释说明局限）。
-    const dropToLine = heavy && zb > MARGIN_CALL_RATIO
-      ? +(((MARGIN_CALL_RATIO / zb) - 1) * 100).toFixed(1)
-      : null;
+    const mre = Number(x.RZMRE) || 0;
+    const che = Number(x.RZCHE) || 0;
+    const repayRatio = mre > 0 ? +(che / mre).toFixed(2) : null;
+    // 展示用风险等级：有行情按跌幅分级；非交易时段（无行情）按「高杠杆 + 偿还比」推导。
+    // 否则收盘后一整页都显示「低」，用户会以为没有风险——偿还比 ≥2 = 还款是借新钱的
+    // 2 倍，通常对应被动强平或集中撤杠杆，是 T+1 就能看到的最强危险信号。
+    // （注：不做「距平仓线还差多少」的 per-stock 估算——那取决于每个账户的保证金
+    // 比例与成本，免费数据不可得，硬算是错数，故只给分级不给伪精确距离。）
+    let riskLevel;
+    if (pct != null) {
+      // 有行情：当日跌幅分级为主，但「高杠杆 + 偿还比≥2」是被动强平信号，
+      // 不依赖当日跌幅也要体现——双信号取高，避免周五没跌但还款激进被漏掉
+      if (heavy && pct <= -7) riskLevel = 'critical';
+      else if (heavy && pct <= -3) riskLevel = 'high';
+      else if (pct <= -7) riskLevel = 'watch';
+      else if (heavy && repayRatio != null && repayRatio >= 2) riskLevel = 'mid';
+      else if (repayRatio != null && repayRatio >= 2) riskLevel = 'watch';
+      else riskLevel = 'low';
+    } else {
+      if (heavy && repayRatio != null && repayRatio >= 2) riskLevel = 'high';
+      else if (heavy && repayRatio != null && repayRatio >= 1.5) riskLevel = 'mid';
+      else if (repayRatio != null && repayRatio >= 2) riskLevel = 'watch';
+      else riskLevel = 'low';
+    }
     return {
       code: String(x.SCODE),
       name: x.SECNAME,
@@ -168,12 +330,12 @@ export async function buildMarginHeavy(date, quotes = [], topN = 30) {
       buyYi: +(Number(x.RZMRE) / 1e8).toFixed(2),
       netYi: Number(x.RZJME) ? +(Number(x.RZJME) / 1e8).toFixed(2) : null,
       // 偿还/买入比：>1 表示偿还多于买入（撤杠杆），显著 >1 常对应被动强平
-      repayRatio: Number(x.RZMRE) > 0 ? +(Number(x.RZCHE) / Number(x.RZMRE)).toFixed(2) : null,
+      repayRatio,
       heavy,
       pct,
       price: q && q.price != null ? q.price : null,
       pressure,
-      dropToLine,
+      riskLevel,
     };
   });
   return { date: used, rows };

@@ -194,7 +194,7 @@ export function buildLeaderPool(pools, day, persist = true) {
       heights: t.heights,
       gaps: t.gaps,
       stocks: t.stocks.map((s) => ({
-        code: s.code, name: s.name, lianban: s.lianban || 1, sealFund: fmtSeal(s.sealFund),
+        code: s.code, name: s.name, lianban: s.lianban || 1, sealFund: fmtSeal(s.sealFund), dev10: s.dev10 ?? null, dev30: s.dev30 ?? null, trigGain: s.trigGain ?? null, trigRule: s.trigRule ?? null, trigPrice: s.trigPrice ?? null,
       })),
       leader: { code: top.code, name: top.name, lianban: top.lianban || 1, sealFund: fmtSeal(top.sealFund) },
       second: t.stocks[1]
@@ -237,6 +237,11 @@ export function buildLeaderPool(pools, day, persist = true) {
     return {
       code: s.code, name: s.name, lianban: s.lianban || 1,
       industry: s.industry || '其他',
+      dev10: s.dev10 ?? null,
+      dev30: s.dev30 ?? null,
+      trigGain: s.trigGain ?? null,
+      trigRule: s.trigRule ?? null,
+      trigPrice: s.trigPrice ?? null,
       sealFund: fmtSeal(s.sealFund), firstSeal: s.firstSeal || null,
       sealRatio: s.floatCap > 0 && s.sealFund ? +((s.sealFund / s.floatCap) * 100).toFixed(2) : null,
       zhaCount: s.zhaCount || 0,
@@ -302,6 +307,10 @@ export function buildLeaderPool(pools, day, persist = true) {
     .map((z) => ({
       code: z.code, name: z.name, lianban: z.lianban || 1,
       industry: z.industry || '其他',
+      dev10: z.dev10 ?? null,
+      dev30: z.dev30 ?? null,
+      trigGain: z.trigGain ?? null,
+      trigRule: z.trigRule ?? null,
       wasTier: prevTier.get(z.code) || null,
       sealFund: fmtSeal(z.sealFund),
       // 是否就是昨日最高板（高度真空的制造者）

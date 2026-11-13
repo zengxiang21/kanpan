@@ -1,4 +1,4 @@
-// 全市场日线历史库：腾讯 ifzq 日K(主) + 新浪(备)，JSON 落盘，每日增量
+﻿// 全市场日线历史库：腾讯 ifzq 日K(主) + 新浪(备)，JSON 落盘，每日增量
 // 供形态扫描器计算均线/量能/强势基因
 import fs from 'node:fs';
 import path from 'node:path';
@@ -8,7 +8,7 @@ import { fetchGBK } from './em.js';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DIR = path.join(__dirname, '..', 'data', 'history');
 const FILE = path.join(DIR, 'kline.json');
-const BARS = 80; // 每只保留 80 根日K
+const BARS = 160; // 每只保留 160 根日K（2026-11-12 由 80 加深：60 日回看类策略需要更长基线，回测样本深度×2）
 
 export const historyState = {
   bars: {},        // code -> [[date, open, close, high, low, vol股], ...]
@@ -41,8 +41,13 @@ function saveHistory() {
   }
 }
 
+// 沪市前缀含 5 开头场内基金ETF（2026-11-08 修复：与 em.js 同款问题，510300 等被错配 sz 导致空K线）
+// 沪市前缀含 5 开头场内基金ETF（2026-11-08 修复：与 em.js 同款问题，510300 等被错配 sz 导致空K线）
+// 沪市前缀：5/6/9（ETF/主板/B股）+ 11（沪市可转债）；其余深市（含 12/13 深转债）
+// 2026-11-11 修：原写法 /^(5|6|9)/ 把沪市转债 11xxxx 判成 sz → 转债日线全拉空，
+// 导致异动提醒等依赖日线的模块完全看不到转债（用户实测：福新转债已提示而我们没有）。
 function txCode(code) {
-  return (/^(6|9)/.test(code) ? 'sh' : 'sz') + code;
+  return (/^(5|6|9|11)/.test(code) ? 'sh' : 'sz') + code;
 }
 
 async function fetchKlineTencent2(code, bars) {
@@ -107,8 +112,9 @@ async function downloadBatch(codes, lastDate, delayMs) {
   let ok = 0, fail = 0;
   for (const code of codes) {
     const mine = historyState.bars[code];
-    if (lastDate && mine && mine.length && mine.at(-1)[0] === lastDate) {
-      ok++; // 已是最新，增量跳过
+    // 2026-11-12 修：新鲜度除日期外还需 bar 数量达标——BARS 80→160 后，80 根旧数据被日期判重跳过，永远升不上 160
+    if (lastDate && mine && mine.length && mine.at(-1)[0] === lastDate && mine.length >= BARS - 5) {
+      ok++; // 已是最新且足量，增量跳过
       continue;
     }
     if (!lastDate && mine && mine.length >= BARS - 5) {
@@ -141,6 +147,9 @@ let started = false;
 export function ensureHistoryStarted(getCodes) {
   if (started) return;
   started = true;
+  // 先载磁盘缓存（2026-11-06）：此前每次重启都从零下载，启动后 3-5 分钟历史功能全瞎；
+  // 载入后 downloadBatch 按断点续传/增量基准工作，秒级可用
+  loadHistory();
   (async () => {
     // 等待全市场扫描给出股票清单
     let codes = null;
@@ -175,4 +184,38 @@ export function ensureHistoryFresh(getCodes) {
   if (!historyState.loaded && !Object.keys(historyState.bars).length) return;
   if (historyState.progress.running) return;
   ensureHistoryStarted(getCodes);
+}
+
+// 转债日线补充通道（2026-11-11）
+// 转债代码 11/12/13 开头，与股票共用 historyState.bars（代码段不冲突），
+// 让异动提醒 / 形态扫描等依赖日线的模块也能覆盖可转债。
+let bondStarted = false;
+export function ensureBondHistoryStarted(getBondCodes) {
+  if (bondStarted) return;
+  bondStarted = true;
+  if (!historyState.loaded) loadHistory();
+  (async () => {
+    let codes = null;
+    for (let i = 0; i < 60 && !codes; i++) {
+      codes = getBondCodes();
+      if (!codes) await new Promise((r) => setTimeout(r, 3000));
+    }
+    if (!codes || !codes.length) { console.log('[history] 拿不到转债清单，跳过转债日线'); return; }
+    // 只下当前还没有日线的（增量：已有 80 根的不重拉）
+    const todo = codes.filter((c) => !(historyState.bars[c] && historyState.bars[c].length >= BARS - 5));
+    if (!todo.length) { console.log('[history] 转债日线已是最新', codes.length, '只'); return; }
+    console.log('[history] 开始下载转债日线', todo.length, '只…');
+    const p = { running: true, done: 0, total: todo.length, ok: 0, fail: 0 };
+    const CHUNK = 200;
+    for (let i = 0; i < todo.length; i += CHUNK) {
+      await downloadBatch(todo.slice(i, i + CHUNK), null, 0);
+      console.log(`[history] 转债 ${p.done}/${p.total} ok=${p.ok} fail=${p.fail}`);
+      saveHistory(); // 转债量小，每批落盘，避免中途被杀全丢
+    }
+    const dates = Object.values(historyState.bars).map((b) => (b.length ? b.at(-1)[0] : '')).sort();
+    historyState.meta.lastBarDate = dates.at(-1) || null;
+    historyState.meta.updatedAt = Date.now();
+    saveHistory();
+    console.log('[history] 转债日线完成 ·', Object.keys(historyState.bars).length, '只（股+债）');
+  })();
 }

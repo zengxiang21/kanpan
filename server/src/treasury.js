@@ -22,6 +22,24 @@ const SERIES = {
   DGS30: { name: '美国30年期国债收益率', short: '美债30Y', weight: 2 },
 };
 
+// 全球流动性锚：汇率 / 恐慌指数 / 美元指数（同一 FRED 公开端点，逐个独立容错）
+// 为什么放这一页：A 股超短线的风险偏好不只受国内流动性影响——
+//   人民币快速贬值 → 外资流出压力；VIX 飙升 → 全球risk-off；美元走强 → 新兴市场承压。
+const GLOBAL_SERIES = {
+  DEXCHUS: {
+    name: '人民币汇率(在岸)', short: 'USDCNY', dp: 4,
+    note: '人民币快速贬值 → 外资流出压力，压制核心资产与北向偏好品种',
+  },
+  VIXCLS: {
+    name: 'VIX 恐慌指数', short: 'VIX', dp: 2,
+    note: '>25 外围风险厌恶升温，隔夜外盘利空易放大；<15 风险偏好高涨',
+  },
+  DTWEXBGS: {
+    name: '美元指数(广义)', short: 'DXY', dp: 2,
+    note: '美元走强 → 全球流动性收紧，新兴市场股市承压',
+  },
+};
+
 const CSV_URL = 'https://fred.stlouisfed.org/graph/fredgraph.csv?id=';
 
 /** 拉一个序列的完整历史：[{date, value}]，跳过 FRED 用 "." 表示的缺失日 */
@@ -37,6 +55,18 @@ async function fetchSeries(id) {
     if (Number.isFinite(n)) out.push({ date: d.trim(), value: n });
   }
   return out;
+}
+
+// FRED 是日频数据，模块级缓存 15 分钟：页面 5 分钟一刷，
+// 没有缓存的话每次请求都要重下 6 份全历史 CSV（实测约 5-7 秒），加上缓存后秒回。
+const SERIES_CACHE = new Map(); // id -> { at, series }
+const SERIES_TTL = 15 * 60 * 1000;
+async function fetchSeriesCached(id) {
+  const hit = SERIES_CACHE.get(id);
+  if (hit && Date.now() - hit.at < SERIES_TTL) return hit.series;
+  const series = await fetchSeries(id);
+  SERIES_CACHE.set(id, { at: Date.now(), series });
+  return series;
 }
 
 /** 百分位：value 在 series 中的位置（0-100）。等于「有多少比例的历史值低于当前值」 */
@@ -69,7 +99,7 @@ export async function buildTreasury(limit = 120) {
   const n = Number.isFinite(Number(limit)) && Number(limit) > 0 ? Math.min(500, Math.floor(Number(limit))) : 120;
   const ids = Object.keys(SERIES);
 
-  const loaded = await Promise.all(ids.map((id) => fetchSeries(id).catch(() => [])));
+  const loaded = await Promise.all(ids.map((id) => fetchSeriesCached(id).catch(() => [])));
   const series = {};
   ids.forEach((id, i) => { series[id] = loaded[i]; });
 
@@ -97,6 +127,30 @@ export async function buildTreasury(limit = 120) {
       // 最近 N 日趋势（画图用）
       trend: s.slice(-n).map((p) => [p.date, p.value]),
     });
+  }
+
+  // 每日百分位走势（美债10Y）：近 20 年每一天的收益率，在 1962 至今全历史中的百分位。
+  // 全历史约 1.6 万个交易日，逐日二分查找；窗口取近 5000 日（20 年）兼顾现代周期
+  // （GFC/QE/taper/COVID/2022 加息周期）与传输体积，参照系仍是全历史。
+  let pctTrend = null;
+  {
+    const s10 = series.DGS10 || [];
+    if (s10.length > 100) {
+      const sorted = s10.map((p) => p.value).sort((a, b) => a - b);
+      const pctOf = (v) => {
+        let lo = 0, hi = sorted.length;
+        while (lo < hi) { const mid = (lo + hi) >> 1; if (sorted[mid] < v) lo = mid + 1; else hi = mid; }
+        return +((lo / sorted.length) * 100).toFixed(1);
+      };
+      const win = s10.slice(-5000);
+      pctTrend = {
+        points: win.map((p) => [p.date, pctOf(p.value)]),
+        windowStart: win[0].date,
+        windowEnd: win[win.length - 1].date,
+        refSamples: sorted.length,
+        refStart: s10[0].date,
+      };
+    }
   }
 
   // 期限利差 10Y-2Y：倒挂是经典衰退信号
@@ -127,12 +181,35 @@ export async function buildTreasury(limit = 120) {
     };
   }
 
+  // 全球流动性锚：并行拉取（3 个全历史 CSV 顺序拉要十几秒），单个失败不影响美债主表
+  const gLoaded = await Promise.all(Object.keys(GLOBAL_SERIES).map((id) => fetchSeriesCached(id).catch(() => [])));
+  const globals = [];
+  Object.keys(GLOBAL_SERIES).forEach((id, i) => {
+    const g = gLoaded[i];
+    if (!g || !g.length) return;
+    const cur = g[g.length - 1];
+    const prev = g.length > 1 ? g[g.length - 2] : null;
+    const dp = GLOBAL_SERIES[id].dp;
+    globals.push({
+      id,
+      name: GLOBAL_SERIES[id].name,
+      short: GLOBAL_SERIES[id].short,
+      value: +cur.value.toFixed(dp),
+      date: cur.date,
+      change: prev ? +(cur.value - prev.value).toFixed(dp) : null,
+      pct1y: percentileOf(tail(g, 250), cur.value),
+      note: GLOBAL_SERIES[id].note,
+    });
+  });
+
   rows.sort((a, b) => b.weight - a.weight || a.id.localeCompare(b.id));
 
   return {
     rows,
+    globals,
+    pctTrend,
     spread,
     note: '数据源 FRED（圣路易斯联储）公开 CSV 端点，无需 key，日频。百分位 = 当前值在对应历史窗口中的位置（有多少比例的历史值低于当前值）。',
-    source: 'FRED fredgraph.csv（DGS10/DGS2/DGS30）',
+    source: 'FRED fredgraph.csv（DGS10/DGS2/DGS30 + DEXCHUS/VIXCLS/DTWEXBGS）',
   };
 }

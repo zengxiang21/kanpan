@@ -1,5 +1,5 @@
 // 情绪周期判定单测：node scripts/test-emotion.mjs
-import { cycleStage, PLAYBOOK } from '../server/src/emotion.js';
+import { cycleStage, PLAYBOOK, armsLabel } from '../server/src/emotion.js';
 
 let pass = 0, fail = 0;
 function eq(actual, expected, label) {
@@ -54,6 +54,21 @@ try {
   eq(typeof r.desc, 'string', 'desc 是字符串');
   eq(typeof r.playbook, 'string', 'playbook 是字符串');
 } catch (e) { fail++; console.log('  FAIL 空输入抛错: ' + e.message); }
+
+console.log('\n[8] ARMS 市场宽度解读（阈值边界）');
+eq(armsLabel(null), null, '无数据→null');
+eq(armsLabel(0.5), '量能配合上涨，可积极', '0.5<0.7→积极');
+eq(armsLabel(0.7), '多方略占优', '0.7边界→多方略占优');
+eq(armsLabel(0.99), '多方略占优', '0.99<1.0→多方略占优');
+eq(armsLabel(1.0), '多空均衡偏弱', '1.0边界→均衡偏弱');
+eq(armsLabel(1.3), '多空均衡偏弱', '1.3边界→均衡偏弱');
+eq(armsLabel(1.31), '下跌吸金，控仓观望', '1.31>1.3→控仓观望');
+
+console.log('\n[9] ARMS 公式：(涨家数/跌家数) ÷ (涨成交额/跌成交额)');
+const armsOf = (adv, dec, advAmt, decAmt) => +((adv / dec) / (advAmt / decAmt)).toFixed(2);
+eq(armsOf(3000, 1000, 4000e8, 2000e8), 1.5, '涨跌家数比3x但成交额比2x→ARMS 1.5（下跌吸金）');
+eq(armsOf(1000, 3000, 4000e8, 2000e8), 0.17, '家数比1/3但成交额比2x→ARMS≈0.17（量能配合上涨）');
+eq(armsOf(2000, 2000, 3000e8, 3000e8), 1, '家数与成交额同比→ARMS=1');
 
 console.log(`\n===== ${pass} passed, ${fail} failed =====`);
 process.exit(fail ? 1 : 0);

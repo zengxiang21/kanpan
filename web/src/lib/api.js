@@ -34,9 +34,29 @@ function buildReviewFromEvents(events) {
 }
 
 let cloudCache = null;
+
+// 历史遗留：部分页面调用 /api/reviewDates、/api/auctionDates，
+// 后端真实路由是 /api/review/dates、/api/auction/dates（此前一直是 404，日期选择器失效）。
+// 在这里做本地别名映射，页面组件一行不用改；云端模式仍按下面的 key 返回空数组。
+const LOCAL_ALIAS = {
+  reviewDates: 'review/dates',
+  auctionDates: 'auction/dates',
+};
+
+/** 本地模式的写接口（定稿类操作）。云端只读快照不支持写，直接返回明确原因。 */
+export async function postApi(path, body = {}) {
+  if (CLOUD) return { ok: false, reason: '云端只读快照模式不支持定稿操作，请切到本地服务' };
+  const r = await fetch('/api/' + path, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body || {}),
+  });
+  return r.json().catch(() => ({ ok: false, reason: 'HTTP ' + r.status }));
+}
+
 export async function api(path) {
   if (!CLOUD) {
-    const r = await fetch('/api/' + path);
+    const r = await fetch('/api/' + (LOCAL_ALIAS[path] || path));
     return r.json();
   }
   if (!cloudCache) {
@@ -58,6 +78,9 @@ export async function api(path) {
   }
   // 快照里的顶层字段即可直接命中；earnings/us 的 key 含斜杠，需显式映射
   if (key === 'earnings/us') return cloudCache.earnings || { events: [] };
+  if (key === 'decision') return { snapshots: cloudCache.decision?.snapshots || [] };
+  if (key === 'election') return cloudCache.election || null;
+  if (key === 'sectorlog') return cloudCache.sectorlog ? { snapshots: cloudCache.sectorlog.snapshots || [], predict: cloudCache.sectorlog.predict || [] } : null;
   if (key === 'margin') return cloudCache.margin || null;
   if (key === 'liquidation') return cloudCache.liquidation || null;
   if (key === 'treasury') return cloudCache.treasury || null;
