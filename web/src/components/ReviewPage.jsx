@@ -5,6 +5,7 @@ import { useEffect, useState } from 'react';
 import { fmtPrice, fmtPct, pctCls, fmtAmount } from '../lib/format.js';
 import { api, CLOUD } from '../lib/api.js';
 import { useFlash } from '../lib/useFlash.js';
+import FutuPosBrief from './FutuPosBrief.jsx';
 
 const LEVEL_META = {
   hot: { label: '重仓出击', cls: 'lab-hot', border: 'var(--up)' },
@@ -338,6 +339,9 @@ export default function ReviewPage({ tick, watch, onOpenStock, onOpenPage }) {
           </select>
         )}
       </h2>
+
+      {/* 机构多空简报（期指前20席位：主力在A股加/减仓、大盘还是小盘） */}
+      <FutuPosBrief />
 
       {/* ① 今日复盘 · 明日竞价验证（前瞻：晚上为明天准备，条件预置） */}
       {verify && verify.forward && verify.forward.targets.length > 0 && (

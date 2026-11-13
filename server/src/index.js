@@ -51,7 +51,7 @@ import { buildUsMapStats } from './usmap.js';
 import { getFng, getFearGreedAll } from './fng.js';
 import { getAlerts } from './alerts.js';
 import { ensureSeatSnapshot, buildSeatStats } from './seatflow.js';
-import { ensureFutuPosSnapshot, buildFutuPos, futuPosDates, buildFutuTrend, getMainContract } from './futupos.js';
+import { ensureFutuPosSnapshot, buildFutuPos, futuPosDates, buildFutuTrend, getMainContract, backfillFutuPos } from './futupos.js';
 // 别名导入：history.js 已导出 getKline（A股日K），重名会直接 SyntaxError 起不来
 import { getKline as getOuterKline, getQuote as getOuterQuote } from './futures.js';
 import { buildMarginSummary, buildLiquidationRisk } from './margin.js';
@@ -236,12 +236,37 @@ app.get('/api/futupos/trend', async (req, res) => {
 });
 
 // 期指会员多空持仓（中信期货等重点机构净空单/净多单；东财数据中心，T 日盘后落盘）
+// 附带现货快照摘要（spot）供前端做「期指 × 现货」交叉验证
+function spotSummary() {
+  const t = state.tick;
+  if (!t) return null;
+  return {
+    phase: state.phase || null,
+    indices: (t.indices || []).map((i) => ({ name: i.name, pct: i.pct })),
+    advancers: t.advancers ?? null, decliners: t.decliners ?? null,
+    amount2m: t.amount2m ?? null, amountDeltaPct: t.amountDeltaPct ?? null,
+    ztCount: t.ztCount ?? null, dtCount: t.dtCount ?? null, zbCount: t.zbCount ?? null,
+    zhaRate: t.zhaRate ?? null, maxLianban: t.maxLianban ?? null,
+    cycleStage: t.emotionLabel || null,
+  };
+}
 app.get('/api/futupos', async (req, res) => {
   try {
     const date = String(req.query.date || '');
     if (date && !/^\d{8}$/.test(date)) return res.status(400).json({ error: 'date 需为 yyyyMMdd' });
     if (!date && state.tradingDay) await ensureFutuPosSnapshot(state.tradingDay).catch(() => {});
-    res.json(buildFutuPos(date || undefined));
+    res.json({ ...buildFutuPos(date || undefined), spot: spotSummary() });
+  } catch (e) {
+    res.status(502).json({ error: e.message });
+  }
+});
+
+// 手动回溯填充近 N 个交易日存档（东财失败自动降级中金所 CSV）
+app.get('/api/futupos/backfill', async (req, res) => {
+  try {
+    const days = Math.min(Number(req.query.days) || 10, 30);
+    const out = await backfillFutuPos(days);
+    res.json({ ok: true, backfilled: out, dates: futuPosDates() });
   } catch (e) {
     res.status(502).json({ error: e.message });
   }
@@ -1628,6 +1653,10 @@ app.listen(PORT, '0.0.0.0', () => {
   }, 30 * 60_000);
   // ===== 期指会员多空持仓每日快照（机构多空单页数据源）=====
   // 东财 T 日约 15:30-18:00 更新；收盘后（15:40 起）每 15 分钟试拉，落盘即止。
+  // 首次启动存档不足 6 天时，回溯填充近 10 个交易日（让「按前几天数据判断」立即可用）。
+  if (futuPosDates().length < 6) {
+    backfillFutuPos(10).then((out) => { if (out.length) console.log('[futupos] 回溯填充', out.join(',')); }).catch(() => {});
+  }
   setInterval(async () => {
     try {
       const day = state.tradingDay;

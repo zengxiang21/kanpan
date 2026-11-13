@@ -71,6 +71,65 @@ function ConclusionCard({ data }) {
         </div>
       )}
       {citicTxt && <div style={{ fontSize: 12, color: 'var(--muted)', marginTop: 8 }}>{citicTxt}</div>}
+      {data?.multiDay?.chg3 != null && (
+        <div style={{ fontSize: 12, color: 'var(--muted)', marginTop: 4 }}>
+          近 3 个交易日累计{data.multiDay.chg3 > 0 ? '收窄' : '扩大'} {fmtInt(Math.abs(data.multiDay.chg3))} 手
+          {Math.abs(data.multiDay.streak) >= 2 && <> · 连续 {Math.abs(data.multiDay.streak)} 日{data.multiDay.streak > 0 ? '回补' : '减仓'}</>}
+          （共 {data.multiDay.sampleDays} 日存档）
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** 期指 × 现货交叉验证卡：单看期指分不清「对冲拆除」还是「主动做多」，用现货当日状态印证 */
+function CrossCard({ data }) {
+  const spot = data?.spot;
+  const chg = data?.totals?.netChg;
+  if (!spot || chg == null) return null;
+  const idxAvg = spot.indices?.length ? spot.indices.reduce((a, i) => a + (i.pct ?? 0), 0) / spot.indices.length : null;
+  let score = 0;
+  if (idxAvg != null) score += idxAvg > 0.3 ? 1 : idxAvg < -0.3 ? -1 : 0;
+  if (spot.zhaRate != null) score += spot.zhaRate < 0.3 ? 1 : spot.zhaRate > 0.45 ? -1 : 0;
+  if (spot.ztCount != null && spot.dtCount != null) score += spot.ztCount > spot.dtCount * 3 ? 1 : -1;
+  if (spot.advancers != null && spot.decliners != null) score += spot.advancers > spot.decliners ? 1 : -1;
+  const spotTone = score >= 2 ? '强' : score <= -2 ? '弱' : '中性';
+  const futDir = chg > 0 ? 1 : chg < 0 ? -1 : 0; // 1=回补(对冲减仓)，-1=减仓(对冲加仓)
+  let verdict, tone, why;
+  if (futDir > 0 && spotTone === '强') {
+    verdict = '共振：回补可信'; tone = 'up';
+    why = '期指空头在撤 + 现货涨停/上涨家数占优——机构回补有现货配合，信号质量高';
+  } else if (futDir > 0 && spotTone === '弱') {
+    verdict = '背离：慎信回补'; tone = 'muted';
+    why = '期指空头在撤，但现货跌多涨少/炸板高——更可能是「股票已卖出、不再需要对冲」而非主动做多，等现货转强再确认';
+  } else if (futDir > 0) {
+    verdict = '待确认'; tone = 'muted';
+    why = '期指回补，但现货多空分化不明显，看次日现货是否配合';
+  } else if (futDir < 0 && spotTone === '弱') {
+    verdict = '共振：对冲加仓'; tone = 'down';
+    why = '期指空头加码 + 现货走弱——机构对冲需求上升，对现货谨慎，防退潮';
+  } else if (futDir < 0 && spotTone === '强') {
+    verdict = '背离：别当看空'; tone = 'muted';
+    why = '期指加空但现货很强——加空更可能是持股对冲（防回调），不是看空信号，防逼空';
+  } else {
+    verdict = '待确认'; tone = 'muted';
+    why = '期指减仓（对冲加仓），现货分化不明显，继续观察';
+  }
+  return (
+    <div className="panel" style={{ marginBottom: 10, borderColor: tone === 'up' ? 'var(--up)' : tone === 'down' ? 'var(--down)' : 'var(--border)' }}>
+      <h3>🔀 期指 × 现货 交叉验证</h3>
+      <div style={{ display: 'flex', alignItems: 'baseline', gap: 10, flexWrap: 'wrap' }}>
+        <b style={{ fontSize: 20 }} className={tone}>{verdict}</b>
+        <span style={{ fontSize: 12, color: 'var(--text)', flex: 1, minWidth: 240 }}>{why}</span>
+      </div>
+      <div className="note" style={{ marginTop: 6 }}>
+        现货当日：{spot.indices?.slice(0, 2).map((i) => `${i.name} ${i.pct > 0 ? '+' : ''}${i.pct}%`).join(' · ') || '—'}
+        {spot.ztCount != null && <> · 涨停 {spot.ztCount} / 跌停 {spot.dtCount ?? 0}</>}
+        {spot.zhaRate != null && <> · 炸板率 {(spot.zhaRate * 100).toFixed(0)}%</>}
+        {spot.advancers != null && spot.decliners != null && <> · 涨/跌 {spot.advancers}/{spot.decliners}</>}
+        {spot.amount2m != null && <> · 两市 {Math.round(spot.amount2m / 1e8)} 亿{spot.amountDeltaPct != null && <>（{spot.amountDeltaPct > 0 ? '+' : ''}{spot.amountDeltaPct}%）</>}</>}
+        {spot.cycleStage && <> · {spot.cycleStage}</>}
+      </div>
     </div>
   );
 }
@@ -184,6 +243,27 @@ function Details({ data, date, setDate, dates, load, loading }) {
             {loading && <span className="muted" style={{ fontSize: 11 }}>加载中…</span>}
             <span className="muted" style={{ fontSize: 11 }}>{sig?.text}</span>
           </div>
+          {/* 近 8 日存档（按前几天数据判断的依据） */}
+          {(data?.recent || []).length > 1 && (
+            <div className="panel" style={{ marginBottom: 8 }}>
+              <h3>近 {data.recent.length} 日前 20 净空单存档</h3>
+              <table className="tbl compact">
+                <thead><tr><th>日期</th><th style={{ textAlign: 'right' }}>多单</th><th style={{ textAlign: 'right' }}>空单</th><th style={{ textAlign: 'right' }}>净持仓</th><th style={{ textAlign: 'right' }}>较上日</th><th>源</th></tr></thead>
+                <tbody>
+                  {data.recent.map((r) => (
+                    <tr key={r.date}>
+                      <td className="name">{r.date.slice(4, 6)}/{r.date.slice(6, 8)}</td>
+                      <td style={{ textAlign: 'right' }}>{fmtInt(r.long)}</td>
+                      <td style={{ textAlign: 'right' }}>{fmtInt(r.short)}</td>
+                      <td className={netCls(r.net)} style={{ textAlign: 'right', fontWeight: 700 }}>{r.net > 0 ? '+' : ''}{fmtInt(r.net)}</td>
+                      <td className={netCls(r.netChg)} style={{ textAlign: 'right' }}>{fmtChg(r.netChg)}</td>
+                      <td className="muted" style={{ fontSize: 10 }}>{r.source === 'cffex-csv' ? '中金所CSV' : '东财'}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
           {/* 品种详情卡 */}
           <div className="cards" style={{ marginBottom: 8 }}>
             {(data?.varieties || []).map((v) => (
@@ -317,6 +397,8 @@ export default function FutuPosPage() {
         <>
           {/* ① 结论 */}
           <ConclusionCard data={data} />
+          {/* ①.5 期指 × 现货交叉验证 */}
+          <CrossCard data={data} />
           {/* ② 四品种箭头 */}
           <VarietyArrows varieties={data.varieties} />
           {/* ③ 中信 */}

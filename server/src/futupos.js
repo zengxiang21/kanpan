@@ -202,7 +202,7 @@ async function fetchCffexContracts() {
   return out;
 }
 
-/** 单日全品种会员持仓（TYPE=0 会员明细 + TYPE=2 合计行），一次多合约请求 */
+/** 单日全品种会员持仓：主源东财 RPT_FUTU_DAILYPOSITION，失败降级中金所官网 CSV（go-stock 同款三级容错） */
 async function fetchDayPositions(iso, contracts) {
   const codes = VARIETY_ORDER.filter((v) => contracts[v]?.length).flatMap((v) => contracts[v]);
   if (!codes.length) throw new Error('无中金所合约');
@@ -210,54 +210,113 @@ async function fetchDayPositions(iso, contracts) {
   const filter = '(SECURITY_CODE in (' + inList + '))(TRADE_DATE=\'' + iso + '\')(TYPE="' + '0' + '")';
   const url = DC + '?reportName=RPT_FUTU_DAILYPOSITION&columns=ALL&pageNumber=1&pageSize=500&source=WEB&client=WEB'
     + '&filter=' + encodeURIComponent(filter) + '&sortColumns=SECURITY_CODE&sortTypes=1';
-  const r = await fetch(url, { headers: HEADERS, signal: AbortSignal.timeout(15000) });
-  const j = await r.json();
-  const rows = (j?.result?.data || []).map((x) => ({
-    contract: x.SECURITY_CODE,
-    variety: String(x.TRADE_CODE || x.SECURITY_CODE.slice(0, 2)).toUpperCase(),
-    orgCode: x.ORG_CODE,
-    seat: (x.ORG_NAME_ABBR_NEW || x.MEMBER_NAME_ABBR || '').replace(/\(代客\)/g, '') || x.MEMBER_NAME_ABBR,
-    volume: nz(x.VOLUME), volumeChg: nz(x.VOLUME_CHANGE),
-    long: nz(x.LONG_POSITION), longChg: nz(x.LP_CHANGE),
-    short: nz(x.SHORT_POSITION), shortChg: nz(x.SP_CHANGE),
-    netLong: nz(x.NET_LONG_POSITION), netShort: nz(x.NET_SHORT_POSITION),
-    settle: x.SETTLE_PRICE ?? null,
-    lpAvgPrice: x.LP_AVERAGE_PRICE ?? null, spAvgPrice: x.SP_AVERAGE_PRICE ?? null,
-  }));
-  if (!rows.length) throw new Error('期指持仓空响应（可能当日未更新）');
-  // 合计行（TYPE=2）：本日/上日 前20 多空合计，用于交叉校验与「较上日」
-  const f2 = '(SECURITY_CODE in (' + inList + '))(TRADE_DATE=\'' + iso + '\')(TYPE="2")';
-  const u2 = DC + '?reportName=RPT_FUTU_DAILYPOSITION&columns=ALL&pageNumber=1&pageSize=100&source=WEB&client=WEB'
-    + '&filter=' + encodeURIComponent(f2) + '&sortColumns=SECURITY_CODE&sortTypes=1';
-  let totals = [];
   try {
+    const r = await fetch(url, { headers: HEADERS, signal: AbortSignal.timeout(15000) });
+    const j = await r.json();
+    const rows = (j?.result?.data || []).map((x) => ({
+      contract: x.SECURITY_CODE,
+      variety: String(x.TRADE_CODE || x.SECURITY_CODE.slice(0, 2)).toUpperCase(),
+      orgCode: x.ORG_CODE,
+      seat: (x.ORG_NAME_ABBR_NEW || x.MEMBER_NAME_ABBR || '').replace(/\(代客\)/g, '') || x.MEMBER_NAME_ABBR,
+      volume: nz(x.VOLUME), volumeChg: nz(x.VOLUME_CHANGE),
+      long: nz(x.LONG_POSITION), longChg: nz(x.LP_CHANGE),
+      short: nz(x.SHORT_POSITION), shortChg: nz(x.SP_CHANGE),
+      netLong: nz(x.NET_LONG_POSITION), netShort: nz(x.NET_SHORT_POSITION),
+      settle: x.SETTLE_PRICE ?? null,
+      lpAvgPrice: x.LP_AVERAGE_PRICE ?? null, spAvgPrice: x.SP_AVERAGE_PRICE ?? null,
+    }));
+    if (!rows.length) throw new Error('期指持仓空响应');
+    const totals = await fetchDayTotals(iso, inList);
+    return { rows, totals, source: 'eastmoney' };
+  } catch (e) {
+    // 备份源：中金所官网 CSV（/sj/ccpm/YYYYMM/DD/VAR_1.csv，GBK，含每合约前20 多/空单）
+    const csv = await fetchCffexDayPositions(iso);
+    if (csv.rows.length) return { rows: csv.rows, totals: [], source: 'cffex-csv' };
+    throw e;
+  }
+}
+
+/** TYPE=2 合计行（本日/上日 前20 多空合计），交叉校验用 */
+async function fetchDayTotals(iso, inList) {
+  try {
+    const f2 = '(SECURITY_CODE in (' + inList + '))(TRADE_DATE=\'' + iso + '\')(TYPE="2")';
+    const u2 = DC + '?reportName=RPT_FUTU_DAILYPOSITION&columns=ALL&pageNumber=1&pageSize=100&source=WEB&client=WEB'
+      + '&filter=' + encodeURIComponent(f2) + '&sortColumns=SECURITY_CODE&sortTypes=1';
     const r2 = await fetch(u2, { headers: HEADERS, signal: AbortSignal.timeout(15000) });
     const j2 = await r2.json();
-    totals = (j2?.result?.data || []).map((x) => ({
+    return (j2?.result?.data || []).map((x) => ({
       contract: x.SECURITY_CODE, variety: String(x.TRADE_CODE || '').toUpperCase(),
       label: x.MEMBER_NAME_ABBR, long: nz(x.LONG_POSITION), short: nz(x.SHORT_POSITION),
     }));
-  } catch { /* 合计行可选 */ }
-  return { rows, totals };
+  } catch { return []; }
+}
+
+/** 备份源：中金所官网单日 CSV（每品种一个文件，GBK，列：日期,合约,名次,成交量会员,成交量,增减,持买会员,持买量,增减,持卖会员,持卖量,增减） */
+async function fetchCffexDayPositions(iso) {
+  const ym = iso.slice(0, 4) + iso.slice(5, 7);
+  const dd = iso.slice(8, 10);
+  const rows = [];
+  for (const v of VARIETY_ORDER) {
+    const u = 'http://www.cffex.com.cn/sj/ccpm/' + ym + '/' + dd + '/' + v + '_1.csv';
+    try {
+      const r = await fetch(u, { headers: { 'User-Agent': 'Mozilla/5.0', Referer: 'http://www.cffex.com.cn/' }, signal: AbortSignal.timeout(12000), redirect: 'manual' });
+      if (r.status !== 200) continue;
+      const buf = await r.arrayBuffer();
+      const txt = new TextDecoder('gbk').decode(buf);
+      const lines = txt.split(/\r?\n/).filter((l) => l.trim());
+      for (const line of lines.slice(2)) { // 前两行表头
+        const f = line.split(',');
+        if (f.length < 12) continue;
+        const contract = f[1].trim();
+        const buySeat = f[6].trim(), buyAmt = +f[7], buyChg = +f[8];
+        const sellSeat = f[9].trim(), sellAmt = +f[10], sellChg = +f[11];
+        const variety = v;
+        if (buySeat && Number.isFinite(buyAmt)) rows.push({ contract, variety, seat: buySeat.replace(/\(代客\)/g, ''), side: 'buy', long: buyAmt, longChg: Number.isFinite(buyChg) ? buyChg : null, short: null, shortChg: null, volume: null, volumeChg: null, source: 'cffex' });
+        if (sellSeat && Number.isFinite(sellAmt)) rows.push({ contract, variety, seat: sellSeat.replace(/\(代客\)/g, ''), side: 'sell', long: null, longChg: null, short: sellAmt, shortChg: Number.isFinite(sellChg) ? sellChg : null, volume: null, volumeChg: null, source: 'cffex' });
+      }
+    } catch { /* 该品种当日无 CSV */ }
+  }
+  return { rows };
 }
 
 /** 存档当日快照（每日一次，不覆盖） */
 let lastTryAt = 0;
-export async function ensureFutuPosSnapshot(day) {
+export async function ensureFutuPosSnapshot(day, force = false) {
   if (!day || !/^\d{8}$/.test(day)) return null;
   const f = path.join(DIR, day + '.json');
   if (fs.existsSync(f)) return null;
-  // 盘前/盘中数据未出，节流重试（每 10 分钟最多拉一次），避免无谓打东财
-  if (Date.now() - lastTryAt < 10 * 60_000) return null;
+  // 盘前/盘中数据未出，节流重试（每 10 分钟最多拉一次），避免无谓打东财；force=回溯时跳过节流
+  if (!force && Date.now() - lastTryAt < 10 * 60_000) return null;
   lastTryAt = Date.now();
   const iso = ymd(day);
   const contracts = await fetchCffexContracts();
-  const { rows, totals } = await fetchDayPositions(iso, contracts);
-  const data = { day, iso, savedAt: Date.now(), contracts, rows, totals };
+  const { rows, totals, source } = await fetchDayPositions(iso, contracts);
+  const data = { day, iso, savedAt: Date.now(), contracts, rows, totals, source };
   fs.mkdirSync(DIR, { recursive: true });
   fs.writeFileSync(f, JSON.stringify(data));
-  console.log('[futupos] 期指持仓快照已存档', day, '·', rows.length, '行 ·', Object.keys(contracts).length, '品种');
-  return { day, count: rows.length };
+  console.log('[futupos] 期指持仓快照已存档', day, '·', rows.length, '行 ·', Object.keys(contracts).length, '品种 · 源:', source);
+  return { day, count: rows.length, source };
+}
+
+/**
+ * 回溯填充近 N 个交易日存档（一次性）：让「根据前几天数据判断主力动作」立刻有数据可用，
+ * 不必等每日自然积累。只补缺失日期，已存在不覆盖。
+ */
+export async function backfillFutuPos(days = 10) {
+  const have = new Set(futuPosDates());
+  const out = [];
+  const d = new Date();
+  for (let i = 1; i <= days * 2 + 10 && out.length < days; i++) {
+    d.setUTCDate(d.getUTCDate() - 1);
+    const day = d.toISOString().slice(0, 10).replace(/-/g, '');
+    if (have.has(day)) continue;
+    try {
+      const r = await ensureFutuPosSnapshot(day, true);
+      if (r) out.push(day);
+    } catch { /* 非交易日/未发布，跳过 */ }
+    await new Promise((res) => setTimeout(res, 300));
+  }
+  return out;
 }
 
 export function futuPosDates() {
@@ -347,46 +406,81 @@ export function buildFutuPos(day) {
   const citic = members.find((m) => m.seat.includes('中信期货')) || null;
   const citicOut = citic ? { ...citic, detail: memberDetail(citic.seat) } : null;
 
+  // ---- 多日视角：根据前几天数据判断主力动作（回溯填充后立即可用）----
+  const recent = [];
+  for (const dd of dates.slice(0, 8)) {
+    const s = readSnap(dd);
+    if (!s?.rows) continue;
+    const long = s.rows.reduce((a, r) => a + num(r.long), 0);
+    const short = s.rows.reduce((a, r) => a + num(r.short), 0);
+    recent.push({ date: dd, long, short, net: long - short, source: s.source || null });
+  }
+  for (let i = 0; i < recent.length; i++) {
+    recent[i].netChg = i + 1 < recent.length ? recent[i].net - recent[i + 1].net : null;
+  }
+  // 近 3 个交易日累计变化（今天 vs 3 个存档前）
+  const n3 = Math.min(3, recent.length - 1);
+  const chg3 = n3 >= 1 ? recent[0].net - recent[n3].net : null;
+  // 连续同方向天数（正=连续净空收窄/回补，负=连续净空扩大/减仓）
+  let streak = 0;
+  for (let i = 0; i < recent.length - 1; i++) {
+    const c = recent[i].netChg;
+    if (c == null) break;
+    const dir = c > 0 ? 1 : c < 0 ? -1 : 0;
+    if (i === 0) streak = dir;
+    else if (dir !== 0 && dir === streak) streak = streak > 0 ? streak + 1 : streak - 1;
+    else break;
+  }
+  // 近 5 日净变化的均值/标准差（Z 分数雏形，样本少时不用）
+  const chgVals = recent.slice(0, 5).map((r) => r.netChg).filter((v) => v != null);
+  const avg5 = chgVals.length >= 3 ? Math.round(chgVals.reduce((a, b) => a + b, 0) / chgVals.length) : null;
+  const sd5 = chgVals.length >= 3 ? Math.round(Math.sqrt(chgVals.reduce((a, b) => a + (b - (avg5 ?? 0)) ** 2, 0) / chgVals.length)) : null;
+
   // ---- 规则化信号（方法论见《机构多空单-方法论与竞品调研.md》）----
   const totLong = snap.rows.reduce((s, r) => s + num(r.long), 0);
   const totShort = snap.rows.reduce((s, r) => s + num(r.short), 0);
   const totNet = totLong - totShort;
   const prevTotNet = prev?.rows.length ? prev.rows.reduce((s, r) => s + num(r.long) - num(r.short), 0) : null;
   const netChg = prevTotNet == null ? null : totNet - prevTotNet;
-  const signal = buildSignal(totNet, netChg, citic, prevTotNet != null);
+  const signal = buildSignal(totNet, netChg, citic, prevTotNet != null, { chg3, streak });
 
   return {
-    date: snap.day, iso: snap.iso, savedAt: snap.savedAt, dates,
+    date: snap.day, iso: snap.iso, savedAt: snap.savedAt, dates, source: snap.source || null,
     varieties, members, netShortTop, netLongTop,
     citic: citicOut,
     totals: { long: totLong, short: totShort, net: totNet, netChg },
     signal,
+    recent,
+    multiDay: { chg3, streak, avg5, sd5, sampleDays: recent.length },
     note: '前 20 会员口径（交易所只公布前 20）；席位为客户混合持仓（对冲+投机），属性分类人工整理仅供参考；T 日盘后数据。',
   };
 }
 
-/** 规则化信号：净空单的边际变化 > 绝对值；结合中信席位异动 */
-function buildSignal(totNet, netChg, citic, hasPrev) {
+/** 规则化信号：净空单的边际变化 > 绝对值；结合中信席位异动 + 多日连续性 */
+function buildSignal(totNet, netChg, citic, hasPrev, md = {}) {
   if (!hasPrev) return { level: 'na', text: '仅一日快照，无法判断边际变化；积累第二个交易日后自动给出加仓/减仓信号。' };
   const netShort = totNet < 0 ? -totNet : 0;
   const dir = netChg == null ? 0 : netChg; // >0 = 净空收窄（减空倾向），<0 = 净空扩大（加空倾向）
+  const { chg3, streak } = md;
+  const streakTxt = streak <= -2 ? `（且已连续 ${-streak} 日净空扩大）` : streak >= 2 ? `（且已连续 ${streak} 日净空收窄）` : '';
+  const day3Txt = chg3 != null ? ` 近 3 个交易日累计${chg3 > 0 ? '收窄' : '扩大'} ${Math.abs(chg3).toLocaleString()} 手。` : '';
   let level = 'flat';
   let text;
   if (dir < -3000) {
     level = 'bear';
-    text = `前 20 净空单扩大 ${Math.abs(dir).toLocaleString()} 手（现净空 ${netShort.toLocaleString()} 手）——机构对冲需求上升/空头加码，短期调整风险上升，退潮共振信号。`;
+    text = `前 20 净空单扩大 ${Math.abs(dir).toLocaleString()} 手（现净空 ${netShort.toLocaleString()} 手）——机构对冲需求上升/空头加码，短期调整风险上升${streakTxt}。${day3Txt}`;
   } else if (dir < -500) {
     level = 'bear';
-    text = `前 20 净空单小幅扩大 ${Math.abs(dir).toLocaleString()} 手——空头边际走强，留意现货炸板率与跌停家数是否同步恶化。`;
+    text = `前 20 净空单小幅扩大 ${Math.abs(dir).toLocaleString()} 手——空头边际走强${streakTxt}。${day3Txt}`;
   } else if (dir > 3000) {
     level = 'bull';
-    text = `前 20 净空单收窄 ${dir.toLocaleString()} 手（现净空 ${netShort.toLocaleString()} 手）——对冲需求下降/空头减仓，情绪回暖，但需防乐观积累后的上行空间受限。`;
+    text = `前 20 净空单收窄 ${dir.toLocaleString()} 手（现净空 ${netShort.toLocaleString()} 手）——对冲需求下降/空头减仓，情绪回暖${streakTxt}。${day3Txt}`;
   } else if (dir > 500) {
     level = 'bull';
-    text = `前 20 净空单小幅收窄 ${dir.toLocaleString()} 手——空头边际减弱，方向待确认，看次日现货涨停家数是否配合。`;
+    text = `前 20 净空单小幅收窄 ${dir.toLocaleString()} 手——空头边际减弱${streakTxt}。${day3Txt}`;
   } else {
     level = 'flat';
-    text = `前 20 净持仓基本走平（变化 ${dir.toLocaleString()} 手）——多空对峙，无显著边际信号。`;
+    text = `前 20 净持仓基本走平（变化 ${dir.toLocaleString()} 手）——多空对峙${streakTxt}。${day3Txt}`;
   }
   if (citic) {
     const c = citic.netChg;

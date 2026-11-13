@@ -1,6 +1,7 @@
 // 开盘前操作手册：昨日复盘 + 今日竞价实况 + 大盘环境 → 场景化方案
 import { useEffect, useState } from 'react';
 import { api, CLOUD } from '../lib/api.js';
+import FutuPosBrief from './FutuPosBrief.jsx';
 
 const LEVEL_META = {
   go: { cls: 'lb-high', text: '可做' },
@@ -56,6 +57,9 @@ export default function PlaybookPage({ onOpenStock }) {
           {live ? '🔴 竞价实时（9:15-9:25）' : '预演模式（昨日收盘快照）'}
         </span>
       </h2>
+
+      {/* 机构多空简报（期指前20席位 + 明日思路） */}
+      <FutuPosBrief mode="playbook" />
 
       {/* 一页结论 */}
       <div className="panel" style={{ borderLeftWidth: 3, borderLeftColor: em.cls === 'lab-freeze' ? 'var(--down)' : 'var(--accent)' }}>
