@@ -1,7 +1,7 @@
-// 机构多空 · 期指持仓（2026-11-13）：
-// 东财数据中心 RPT_FUTU_DAILYPOSITION，IF/IH/IC/IM 全部挂牌合约的前 20 会员多单/空单持仓。
-// 对齐自媒体「中信期货净空单日报」口径：净空单余额（全部合约合计）+ 今日增减 + 分品种明细。
-// 方法论（净空单边际变化 > 绝对值、席位属性区分、量仓配合）见《机构多空单-方法论与竞品调研.md》。
+// 机构多空 · 期指持仓（结论先行版，2026-11-13 重构）：
+// 用户目标是「机构在加空还是减空」——所以一页只讲四件事：
+//   ① 今天的大结论（超大字）+ 依据  ② 四大品种各一个箭头  ③ 中信期货一张卡  ④ 一张净空走势线
+//   明细（品种卡/榜单/全部会员/双图）全部默认折叠，术语换成人话。
 import { useEffect, useRef, useState } from 'react';
 import * as echarts from 'echarts';
 import { api } from '../lib/api.js';
@@ -10,161 +10,246 @@ const VARIETY_NAMES = { IF: '沪深300', IH: '上证50', IC: '中证500', IM: '�
 const fmtInt = (v) => (v == null ? '—' : Number(v).toLocaleString('zh-CN'));
 const fmtChg = (v) => (v == null ? '—' : (v > 0 ? '+' : '') + Number(v).toLocaleString('zh-CN'));
 const netCls = (net) => (net == null ? 'muted' : net > 0 ? 'up' : net < 0 ? 'down' : 'muted');
-// 席位类型 → 标签样式（投机=橙 / 套保=蓝 / 趋势=紫 / 外资=青 / 其他=灰）
+
+/** 结论卡：一屏只有一个信息——今天机构在加空还是减空 */
+function ConclusionCard({ data }) {
+  const t = data?.totals || {};
+  const net = t.net ?? 0;            // 前20净持仓（多−空），负=净空
+  const netShort = net < 0 ? -net : 0;
+  const chg = t.netChg;              // 较上日（正=净空收窄=减空倾向）
+  let verdict, tone, why;
+  if (chg == null) {
+    verdict = '等明天'; tone = 'muted';
+    why = '今天只有一天快照，明天起自动给出「加空/减空」结论';
+  } else if (chg >= 1000) {
+    verdict = '空头减仓'; tone = 'up';
+    why = `前 20 大会员净空 ${fmtInt(netShort)} 手，较昨日收窄 ${fmtInt(chg)} 手——空头在撤退`;
+  } else if (chg > 0) {
+    verdict = '空头小幅减仓'; tone = 'up';
+    why = `前 20 大会员净空 ${fmtInt(netShort)} 手，较昨日收窄 ${fmtInt(chg)} 手——空头边际走弱`;
+  } else if (chg > -1000) {
+    verdict = '空头小幅加仓'; tone = 'down';
+    why = `前 20 大会员净空 ${fmtInt(netShort)} 手，较昨日扩大 ${fmtInt(-chg)} 手——空头边际走强`;
+  } else {
+    verdict = '空头加仓'; tone = 'down';
+    why = `前 20 大会员净空 ${fmtInt(netShort)} 手，较昨日扩大 ${fmtInt(-chg)} 手——空头在加码`;
+  }
+  const citic = data?.citic;
+  const citicTxt = citic
+    ? `中信期货（最大空头席位）：今日${citic.netChg > 0 ? '加空' : '减空'} ${fmtInt(Math.abs(citic.netChg))} 手，净空 ${fmtInt(citic.netShort)} 手`
+    : '';
+  return (
+    <div className="panel" style={{ marginBottom: 10, textAlign: 'center', padding: '18px 14px', borderColor: tone === 'up' ? 'var(--up)' : tone === 'down' ? 'var(--down)' : 'var(--border)' }}>
+      <div className="muted" style={{ fontSize: 12, marginBottom: 4 }}>今天机构在（前 20 大期货公司席位合计）</div>
+      <div style={{ fontSize: 38, fontWeight: 800, lineHeight: 1.1 }} className={tone}>{verdict}</div>
+      <div style={{ fontSize: 13, color: 'var(--text)', marginTop: 8 }}>{why}</div>
+      {citicTxt && <div style={{ fontSize: 12, color: 'var(--muted)', marginTop: 6 }}>{citicTxt}</div>}
+    </div>
+  );
+}
+
+/** 四品种箭头行：每个品种一句话 */
+function VarietyArrows({ varieties }) {
+  return (
+    <div className="cards" style={{ marginBottom: 10 }}>
+      {(varieties || []).map((v) => {
+        const chg = v.netChg;
+        const down = chg != null && chg < 0; // 净空扩大 = 加空
+        const arrow = chg == null ? '·' : down ? '↘' : '↗';
+        const label = chg == null ? '待定' : down ? '加空' : '减空';
+        const tone = chg == null ? 'muted' : down ? 'down' : 'up';
+        return (
+          <div className="card" key={v.code} style={{ textAlign: 'center' }}>
+            <div className="k">{v.code} · {VARIETY_NAMES[v.code] || v.name}</div>
+            <div style={{ fontSize: 24, fontWeight: 800, margin: '2px 0' }} className={tone}>{arrow} {label}</div>
+            <div className="note">净空 {fmtInt(v.netShort)} 手{chg != null && <> · 较上日 <span className={netCls(chg)}>{fmtChg(chg)}</span></>}</div>
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+/** 极简净空走势：只画一条线，60 日 */
+function MiniTrendChart({ rows }) {
+  const ref = useRef(null);
+  const chart = useRef(null);
+  const dataKey = (rows || []).length + '_' + (rows?.at(-1)?.date || '');
+  useEffect(() => {
+    if (!ref.current || !rows || !rows.length) return;
+    if (!chart.current) chart.current = echarts.init(ref.current);
+    const dates = rows.map((r) => r.date.slice(4, 6) + '/' + r.date.slice(6, 8));
+    const rowMap = new Map(rows.map((r) => [r.date, r]));
+    chart.current.setOption({
+      animation: false,
+      tooltip: {
+        trigger: 'axis', confine: true,
+        formatter: (ps) => {
+          const r = rowMap.get(rows[ps[0].dataIndex].date) || {};
+          return `<b>${ps[0].name}</b><br/>净空单：<b style="color:#e3b341">${fmtInt(Math.abs(r.net ?? 0))} 手</b>`
+            + `<br/><span style="color:#8b949e">多 ${fmtInt(r.long)} · 空 ${fmtInt(r.short)}${r.basis != null ? ` · 基差 ${r.basis >= 0 ? '+' : ''}${r.basis}` : ''}</span>`;
+        },
+      },
+      grid: { left: 8, right: 16, top: 14, bottom: 20 },
+      xAxis: { type: 'category', data: dates, axisLabel: { fontSize: 10, color: '#8b949e', interval: Math.floor(dates.length / 6) }, axisLine: { lineStyle: { color: '#30363d' } } },
+      yAxis: { type: 'value', axisLabel: { fontSize: 10, color: '#8b949e', formatter: (v) => (Math.abs(v) / 10000).toFixed(1) + '万' }, splitLine: { lineStyle: { color: '#21262d' } } },
+      series: [{
+        name: '净空单', type: 'line', data: rows.map((r) => -(r.net ?? 0)), smooth: true, symbol: 'none',
+        lineStyle: { color: '#e3b341', width: 2.4 },
+        areaStyle: { color: { type: 'linear', x: 0, y: 0, x2: 0, y2: 1, colorStops: [{ offset: 0, color: 'rgba(227,179,65,.22)' }, { offset: 1, color: 'rgba(227,179,65,.02)' }] } },
+        markLine: { silent: true, symbol: 'none', data: [{ yAxis: 0 }], lineStyle: { color: '#8b949e', type: 'dashed' }, label: { show: false } },
+      }],
+    }, true);
+    const ro = () => chart.current?.resize();
+    window.addEventListener('resize', ro);
+    return () => window.removeEventListener('resize', ro);
+  }, [dataKey]); // eslint-disable-line react-hooks/exhaustive-deps
+  return <div ref={ref} style={{ width: '100%', height: 200 }} />;
+}
+
+/** 趋势区块：品种切换 + 一条净空线（线往上 = 空头加仓） */
+function MiniTrend() {
+  const [variety, setVariety] = useState('IF');
+  const [data, setData] = useState(null);
+  useEffect(() => {
+    api('futupos/trend?variety=' + variety + '&days=60').then(setData).catch(() => setData(null));
+  }, [variety]);
+  const latest = data?.latest;
+  return (
+    <div className="panel" style={{ marginBottom: 10 }}>
+      <h3>
+        净空单 60 日走势
+        <span className="page-tag">线往上 = 空头加仓</span>
+      </h3>
+      <div className="toolbar" style={{ gap: 6, marginBottom: 6 }}>
+        {['IF', 'IH', 'IC', 'IM'].map((v) => (
+          <button key={v} className={`chip ${variety === v ? 'on' : ''}`} onClick={() => setVariety(v)}>{v}</button>
+        ))}
+        {latest && <span className="muted" style={{ fontSize: 11, marginLeft: 'auto' }}>
+          当前净空 {fmtInt(Math.abs(latest.net))} 手 · 基差 {latest.basis != null ? (latest.basis >= 0 ? '升水 ' : '贴水 ') + Math.abs(latest.basis) : '—'}
+        </span>}
+      </div>
+      {data?.rows?.length ? <MiniTrendChart rows={data.rows} /> : <div className="empty">加载中…</div>}
+      {data?.streakText && <div className="hint" style={{ marginTop: 2 }}>{data.streakText}（{data.contract} 口径）</div>}
+    </div>
+  );
+}
+
+/** 明细区：默认折叠，研究员向 */
+function Details({ data, date, setDate, dates, load, loading }) {
+  const [open, setOpen] = useState(false);
+  const sig = data?.signal;
+  return (
+    <div className="panel">
+      <button className="chip" onClick={() => setOpen(!open)} style={{ width: '100%', textAlign: 'left' }}>
+        {open ? '▾ 收起明细' : '▸ 展开明细'}（品种卡 / 多空榜单 / 全部 {data?.members?.length ?? 0} 家会员 / 双图）
+      </button>
+      {open && (
+        <>
+          <div className="toolbar" style={{ flexWrap: 'wrap', gap: 6, margin: '8px 0' }}>
+            {dates.length > 0 && (
+              <select className="date-select" value={date} onChange={(e) => { setDate(e.target.value); load(e.target.value); }}>
+                {dates.map((d) => <option key={d} value={d}>{d.slice(4, 6)}/{d.slice(6, 8)}</option>)}
+              </select>
+            )}
+            <button className="mini" onClick={() => load(date)}>刷新</button>
+            {loading && <span className="muted" style={{ fontSize: 11 }}>加载中…</span>}
+            <span className="muted" style={{ fontSize: 11 }}>{sig?.text}</span>
+          </div>
+          {/* 品种详情卡 */}
+          <div className="cards" style={{ marginBottom: 8 }}>
+            {(data?.varieties || []).map((v) => (
+              <div className="card" key={v.code}>
+                <div className="k">{v.code} · {VARIETY_NAMES[v.code]}</div>
+                <div className={`v ${netCls(v.net)}`} style={{ fontSize: 18 }}>{v.net > 0 ? '净多 ' : '净空 '}{fmtInt(Math.abs(v.net))}<small>手</small></div>
+                <div className="note">多 {fmtInt(v.long)} · 空 {fmtInt(v.short)} · 空/多 {v.ratio ?? '—'}{v.netChg != null && <> · 较上日 <span className={netCls(v.netChg)}>{fmtChg(v.netChg)}</span></>}<br />{v.contracts.length} 个合约合计</div>
+              </div>
+            ))}
+            <div className="card">
+              <div className="k">前 20 合计</div>
+              <div className={`v ${netCls(data?.totals?.net)}`} style={{ fontSize: 18 }}>净空 {fmtInt(Math.abs(data?.totals?.net ?? 0))}<small>手</small></div>
+              <div className="note">多 {fmtInt(data?.totals?.long)} · 空 {fmtInt(data?.totals?.short)}</div>
+            </div>
+          </div>
+          {/* 中信分品种 */}
+          {data?.citic && (
+            <div className="panel" style={{ background: 'var(--panel2)', borderColor: 'var(--accent)' }}>
+              <h3>🏦 中信期货 · 分品种净空</h3>
+              <div className="cards" style={{ marginBottom: 0 }}>
+                {(data.citic.detail || []).map((g) => (
+                  <div key={g.variety} style={{ background: 'var(--panel)', borderRadius: 6, padding: '5px 9px' }}>
+                    <div className="muted" style={{ fontSize: 10, fontWeight: 700 }}>{g.variety} {VARIETY_NAMES[g.variety]}</div>
+                    <div style={{ fontSize: 13, fontWeight: 700 }} className={netCls(g.net)}>{g.net > 0 ? '净多 ' : '净空 '}{fmtInt(Math.abs(g.net))}</div>
+                    <div style={{ fontSize: 10, color: 'var(--muted)' }}>多 {fmtInt(g.long)} · 空 {fmtInt(g.short)} · {g.netChg > 0 ? '减空 ' : '加空 '}{fmtInt(Math.abs(g.netChg))}</div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+          {/* 净空/净多双榜 */}
+          <div className="row2">
+            {[
+              { key: 'short', title: '🧊 净空单 Top（空方席位）', rows: data?.netShortTop, cls: 'down' },
+              { key: 'long', title: '🔥 净多单 Top（多方席位）', rows: data?.netLongTop, cls: 'up' },
+            ].map((sec) => (
+              <div className="panel" key={sec.key}>
+                <h3>{sec.title}</h3>
+                <table className="tbl compact">
+                  <thead><tr><th>会员</th><th>类型</th><th style={{ textAlign: 'right' }}>净额(手)</th><th style={{ textAlign: 'right' }}>日变化</th></tr></thead>
+                  <tbody>
+                    {(sec.rows || []).map((m) => (
+                      <tr key={m.seat}>
+                        <td className="name">{m.seat}</td>
+                        <td><KindTag kind={m.kind} /></td>
+                        <td className={sec.cls} style={{ textAlign: 'right', fontWeight: 700 }}>{fmtInt(sec.key === 'short' ? m.netShort : m.netLong)}</td>
+                        <td className={netCls(sec.key === 'short' ? -m.netChg : m.netChg)} style={{ textAlign: 'right' }}>{fmtChg(m.netChg)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            ))}
+          </div>
+          {/* 全部会员 */}
+          <div className="panel">
+            <h3>全部上榜会员（跨品种跨合约合计）</h3>
+            <table className="tbl compact">
+              <thead><tr><th>会员</th><th>类型</th><th style={{ textAlign: 'right' }}>多单</th><th style={{ textAlign: 'right' }}>空单</th><th style={{ textAlign: 'right' }}>净持仓</th><th style={{ textAlign: 'right' }}>日变化</th></tr></thead>
+              <tbody>
+                {(data?.members || []).map((m) => (
+                  <tr key={m.seat} className={m.seat === data.citic?.seat ? 'row-today' : ''}>
+                    <td className="name">{m.seat}{m.seat === data.citic?.seat && <small> · 重点关注</small>}</td>
+                    <td><KindTag kind={m.kind} /></td>
+                    <td style={{ textAlign: 'right' }}>{fmtInt(m.long)}</td>
+                    <td style={{ textAlign: 'right' }}>{fmtInt(m.short)}</td>
+                    <td className={netCls(m.net)} style={{ textAlign: 'right', fontWeight: 700 }}>{m.net > 0 ? '+' : ''}{fmtInt(m.net)}</td>
+                    <td className={netCls(m.netChg)} style={{ textAlign: 'right' }}>{fmtChg(m.netChg)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+          <div className="hint" style={{ marginTop: 4 }}>
+            {data?.note} 净持仓 = 多单 − 空单（红=净多，绿=净空）；席位为客户混合持仓（对冲+投机），属性分类人工整理仅供参考。
+          </div>
+        </>
+      )}
+    </div>
+  );
+}
+
 const KIND_CLS = {
   '投机/日内': { background: 'rgba(240,136,62,.12)', color: '#f0883e' },
   '套保/机构': { background: 'rgba(88,166,255,.12)', color: '#58a6ff' },
   '趋势/主动': { background: 'rgba(163,113,247,.14)', color: '#a371f7' },
   '外资': { background: 'rgba(46,204,143,.12)', color: '#2ecc8f' },
   '外资/机构': { background: 'rgba(46,204,143,.12)', color: '#2ecc8f' },
-  '散户/量化': { background: 'var(--panel2)', color: 'var(--muted)' },
   其他: { background: 'var(--panel2)', color: 'var(--muted)' },
 };
 const KindTag = ({ kind }) => {
   const s = KIND_CLS[kind] || KIND_CLS['其他'];
   return <em style={{ fontStyle: 'normal', fontSize: 10, fontWeight: 700, padding: '1px 6px', borderRadius: 4, ...s }}>{kind}</em>;
 };
-
-/** 默认日期：最近一个有数据的交易日 */
-function defaultDate(dates) {
-  return dates && dates.length ? dates[0] : '';
-}
-const fmtD = (d) => (d ? d.slice(4, 6) + '/' + d.slice(6, 8) : '');
-
-/** 期指多空趋势双图（v1.5，参照 go-stock FuturesPositionChart）：
- *  上图 = 现货指数收盘价折线；下图 = 多单(红柱)/空单(绿柱) + 净持仓趋势线(黄，右轴)
- *  数据：东财 RPT_FUTU_NET_POSITION（单合约近 N 日）+ 指数日 K 自算基差 */
-function FutuTrendChart({ rows, variety }) {
-  const ref = useRef(null);
-  const chart = useRef(null);
-  const dataKey = (rows || []).length + '_' + variety + '_' + (rows?.at(-1)?.date || '');
-  useEffect(() => {
-    if (!ref.current || !rows || !rows.length) return;
-    if (!chart.current) chart.current = echarts.init(ref.current);
-    const dates = rows.map((r) => r.date.slice(4, 6) + '/' + r.date.slice(6, 8));
-    const rowMap = new Map(rows.map((r) => [r.date, r]));
-    const idxLine = rows.map((r) => r.indexClose);
-    const hasIdx = idxLine.every((v) => v != null);
-    const topH = hasIdx ? '34%' : '0%';
-    chart.current.setOption({
-      animation: false,
-      tooltip: {
-        trigger: 'axis', confine: true, axisPointer: { type: 'cross' },
-        formatter: (ps) => {
-          const date = ps[0].name;
-          const full = dates[ps[0].dataIndex];
-          const r = rowMap.get(full) || {};
-          const line = (name, val, color) => `<span style="color:${color}">${name}：<b>${val}</b></span>`;
-          let html = `<b>${date}</b><br/>`;
-          if (hasIdx) html += line('指数收盘', r.indexClose ?? '—', '#58a6ff') + `<br/>`;
-          html += line('多单', r.long?.toLocaleString() ?? '—', '#ff5252') + '<br/>'
-            + line('空单', r.short?.toLocaleString() ?? '—', '#2ecc8f') + '<br/>'
-            + line('净持仓', (r.net ?? 0).toLocaleString(), '#e3b341') + '<br/>'
-            + `<span style="color:#8b949e">多单增减 ${r.longChg != null ? (r.longChg > 0 ? '+' : '') + r.longChg.toLocaleString() : '—'} · 空单增减 ${r.shortChg != null ? (r.shortChg > 0 ? '+' : '') + r.shortChg.toLocaleString() : '—'}</span><br/>`
-            + line('基差', r.basis != null ? (r.basis >= 0 ? '+' : '') + r.basis : '—', '#8b949e') + `（${r.basis >= 0 ? '升水' : '贴水'}）`;
-          return html;
-        },
-      },
-      axisPointer: { link: [{ xAxisIndex: 'all' }] },
-      grid: [
-        { left: 62, right: 62, top: 18, height: topH, containLabel: false },
-        { left: 62, right: 62, top: hasIdx ? '44%' : 18, bottom: 26, containLabel: false },
-      ],
-      xAxis: [
-        { type: 'category', data: dates, gridIndex: 0, show: !hasIdx, axisLabel: { fontSize: 10, color: '#8b949e', interval: Math.floor(dates.length / 8) } },
-        { type: 'category', data: dates, gridIndex: 1, axisLabel: { fontSize: 10, color: '#8b949e', interval: Math.floor(dates.length / 8) }, axisLine: { lineStyle: { color: '#30363d' } } },
-      ],
-      yAxis: [
-        { type: 'value', scale: true, gridIndex: 0, show: hasIdx, axisLabel: { fontSize: 10, color: '#58a6ff' }, splitLine: { show: false } },
-        { type: 'value', gridIndex: 1, axisLabel: { fontSize: 10, color: '#8b949e', formatter: (v) => (v / 10000).toFixed(1) + '万' }, splitLine: { lineStyle: { color: '#21262d' } } },
-        { type: 'value', gridIndex: 1, axisLabel: { fontSize: 10, color: '#e3b341' }, splitLine: { show: false } },
-      ],
-      series: [
-        ...(hasIdx ? [{
-          name: '现货指数', type: 'line', data: idxLine, xAxisIndex: 0, yAxisIndex: 0,
-          smooth: true, symbol: 'none', lineStyle: { color: '#58a6ff', width: 1.6 },
-        }] : []),
-        { name: '多单', type: 'bar', data: rows.map((r) => r.long), xAxisIndex: 1, yAxisIndex: 1, barMaxWidth: 8, itemStyle: { color: '#ff5252' } },
-        { name: '空单', type: 'bar', data: rows.map((r) => r.short), xAxisIndex: 1, yAxisIndex: 1, barMaxWidth: 8, itemStyle: { color: '#2ecc8f' } },
-        { name: '净持仓', type: 'line', data: rows.map((r) => r.net), xAxisIndex: 1, yAxisIndex: 2, smooth: true, symbol: 'none', lineStyle: { color: '#e3b341', width: 2 } },
-      ],
-    }, true);
-    const ro = () => chart.current?.resize();
-    window.addEventListener('resize', ro);
-    return () => window.removeEventListener('resize', ro);
-  }, [dataKey]); // eslint-disable-line react-hooks/exhaustive-deps
-  return <div ref={ref} style={{ width: '100%', height: hasIdxHeight(rows) }} />;
-}
-const hasIdxHeight = (rows) => ((rows || []).every((r) => r.indexClose != null) ? 380 : 240);
-
-/** 趋势区块：品种切换 + 合约/区间选择 + 双图 + 连续加减仓摘要 */
-function FutuTrend({ date }) {
-  const [variety, setVariety] = useState('IF');
-  const [days, setDays] = useState(60);
-  const [contract, setContract] = useState('');
-  const [data, setData] = useState(null);
-  const [loading, setLoading] = useState(false);
-  useEffect(() => {
-    setLoading(true);
-    api('futupos/trend?variety=' + variety + '&days=' + days + (contract ? '&contract=' + contract : ''))
-      .then((x) => setData(x))
-      .catch(() => setData(null))
-      .finally(() => setLoading(false));
-  }, [variety, days, contract]);
-  const latest = data?.latest;
-  const rows = data?.rows || [];
-  return (
-    <div className="panel">
-      <h3>
-        📈 多空持仓趋势
-        <span className="page-tag">{data?.contract || '主力合约'}口径</span>
-        <span className="page-tag">近 {rows.length} 个交易日</span>
-      </h3>
-      <div className="toolbar" style={{ flexWrap: 'wrap', gap: 6, marginBottom: 8 }}>
-        {['IF', 'IH', 'IC', 'IM'].map((v) => (
-          <button key={v} className={`chip ${variety === v ? 'on' : ''}`} onClick={() => { setVariety(v); setContract(''); }}>{v}</button>
-        ))}
-        <select className="date-select" value={contract} onChange={(e) => setContract(e.target.value)} title="默认主力合约，可切换其他挂牌合约">
-          <option value="">主力合约{data?.contract ? '（' + data.contract + '）' : ''}</option>
-          {(data?.contracts || []).map((c) => <option key={c} value={c}>{c}</option>)}
-        </select>
-        {[30, 60, 120].map((d) => (
-          <button key={d} className={`chip ${days === d ? 'on' : ''}`} onClick={() => setDays(d)}>{d}日</button>
-        ))}
-        {loading && <span className="muted" style={{ fontSize: 11 }}>加载中…</span>}
-      </div>
-      {data?.error && <div className="empty">{data.error}</div>}
-      {!data?.error && latest && (
-        <>
-          <div className="cards" style={{ marginBottom: 8 }}>
-            <div className="card">
-              <div className="k">净持仓（多−空）</div>
-              <div className={`v ${latest.net > 0 ? 'up' : 'down'}`} style={{ fontSize: 20 }}>{latest.net > 0 ? '净多 ' : '净空 '}{Math.abs(latest.net).toLocaleString()}<small>手</small></div>
-              <div className="note">多 {latest.long?.toLocaleString()} · 空 {latest.short?.toLocaleString()}</div>
-            </div>
-            <div className="card">
-              <div className="k">当日增减</div>
-              <div className="v" style={{ fontSize: 20, color: 'var(--text)' }}>{(latest.longChg ?? 0) >= 0 ? '+' : ''}{(latest.longChg ?? 0).toLocaleString()}<small>多</small></div>
-              <div className="note">空单 {(latest.shortChg ?? 0) >= 0 ? '+' : ''}{(latest.shortChg ?? 0).toLocaleString()} 手</div>
-            </div>
-            <div className="card">
-              <div className="k">基差（指数−期货）</div>
-              <div className={`v ${latest.basis >= 0 ? 'up' : 'down'}`} style={{ fontSize: 20 }}>{latest.basis != null ? (latest.basis >= 0 ? '+' : '') + latest.basis : '—'}</div>
-              <div className="note">{latest.basis >= 0 ? '升水（期指强于现货）' : '贴水（期指弱于现货）'} · 指数 {latest.indexClose?.toLocaleString() ?? '—'}</div>
-            </div>
-            <div className="card">
-              <div className="k">连续方向</div>
-              <div className="v" style={{ fontSize: 20, color: data.streak <= -2 ? 'var(--down)' : data.streak >= 2 ? 'var(--up)' : 'var(--muted)' }}>{data.streak ?? 0}</div>
-              <div className="note">{data.streakText}</div>
-            </div>
-          </div>
-          <FutuTrendChart rows={rows} variety={variety} />
-          <div className="hint" style={{ marginTop: 6 }}>{data.note} 柱=多/空单持仓，黄线=净持仓（右轴），蓝线=现货指数收盘。</div>
-        </>
-      )}
-    </div>
-  );
-}
 
 export default function FutuPosPage() {
   const [data, setData] = useState(null);
@@ -180,184 +265,54 @@ export default function FutuPosPage() {
       .finally(() => setLoading(false));
   };
   useEffect(() => { load(''); }, []);
-  // 盘后数据 17 点前后更新：5 分钟自动刷新一次（只刷当前展示日）
   useEffect(() => {
     const t = setInterval(() => { if (date) load(date); }, 5 * 60_000);
     return () => clearInterval(t);
-  }, [date]);
+  }, [date]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const dates = data?.dates || [];
-  const sig = data?.signal;
-  const sigCls = sig?.level === 'bear' ? 'down' : sig?.level === 'bull' ? 'up' : 'muted';
-  const sigBorder = sig?.level === 'bear' ? 'var(--down)' : sig?.level === 'bull' ? 'var(--up)' : 'var(--border)';
+  const citic = data?.citic;
 
   return (
     <div className="page">
       <h2 className="page-title">
-        机构多空 · 期指持仓
-        <span className="page-tag">中信期货等重点会员净空单/净多单</span>
-        {data?.date && <span className="page-tag">数据日 {fmtD(data.date)}</span>}
-        {data?.savedAt && <span className="page-tag muted">落盘 {new Date(data.savedAt).toLocaleTimeString('zh-CN', { hour12: false })}</span>}
+        机构多空
+        {data?.date && <span className="page-tag">数据日 {data.date.slice(4, 6)}/{data.date.slice(6, 8)}</span>}
       </h2>
-
-      <div className="toolbar" style={{ flexWrap: 'wrap', gap: 6 }}>
-        {dates.length > 0 && (
-          <select className="date-select" value={date} onChange={(e) => { setDate(e.target.value); load(e.target.value); }} title="回看历史快照（每日盘后自动落盘）">
-            {dates.map((d) => <option key={d} value={d}>{fmtD(d)}</option>)}
-          </select>
-        )}
-        <button className="mini" onClick={() => load(date)}>刷新</button>
-        {loading && <span className="muted" style={{ fontSize: 11 }}>加载中…</span>}
-      </div>
 
       {err && <div className="empty">{err}</div>}
       {!data && !err && <div className="empty">加载中…</div>}
-
       {data && !data.date && <div className="empty">暂无快照数据（收盘后自动落盘，约 17 点更新齐）</div>}
-      {data?.date && !(data.varieties || []).length && <div className="empty">该日无快照数据（{data.note || '未落盘'}）</div>}
 
-      {data?.date && (data.varieties || []).length > 0 && (
+      {data?.date && (
         <>
-          {/* ===== 信号横幅：净空单边际变化（方法论：边际 > 绝对值）===== */}
-          {sig && (
-            <div className="panel" style={{ marginBottom: 10, borderColor: sigBorder }}>
-              <div style={{ display: 'flex', alignItems: 'baseline', gap: 8, flexWrap: 'wrap' }}>
-                <b style={{ fontSize: 13 }} className={sigCls}>
-                  {sig.level === 'bear' ? '🧊 空头边际走强' : sig.level === 'bull' ? '🔥 空头边际减弱' : '➖ 多空走平'}
-                </b>
-                <span style={{ fontSize: 12, color: 'var(--text)' }}>{sig.text}</span>
-              </div>
-            </div>
-          )}
-
-          {/* ===== 多空持仓趋势双图（v1.5）===== */}
-          <FutuTrend />
-
-          {/* ===== 品种记分卡：前 20 会员多空合计 ===== */}
-          <div className="cards">
-            {(data.varieties || []).map((v) => (
-              <div className="card" key={v.code}>
-                <div className="k">{v.code} · {VARIETY_NAMES[v.code] || v.name}</div>
-                <div className={`v ${netCls(v.net)}`} style={{ fontSize: 20 }}>
-                  {v.net > 0 ? '净多 ' : '净空 '}{fmtInt(Math.abs(v.net))}
-                  <small>手</small>
-                </div>
-                <div className="note">
-                  多 {fmtInt(v.long)} · 空 {fmtInt(v.short)} · 空/多 {v.ratio ?? '—'}
-                  {v.netChg != null && <> · 较上日 <span className={netCls(v.netChg)}>{fmtChg(v.netChg)}</span></>}
-                  <br />{v.contracts.length} 个合约合计 · 结算 {v.settle ?? '—'}
-                </div>
-              </div>
-            ))}
-            <div className="card">
-              <div className="k">前 20 会员合计</div>
-              <div className={`v ${netCls(data.totals?.net)}`} style={{ fontSize: 20 }}>
-                {data.totals?.net > 0 ? '净多 ' : '净空 '}{fmtInt(Math.abs(data.totals?.net ?? 0))}
-                <small>手</small>
-              </div>
-              <div className="note">
-                多 {fmtInt(data.totals?.long)} · 空 {fmtInt(data.totals?.short)}
-                {data.totals?.netChg != null && <> · 较上日 <span className={netCls(data.totals.netChg)}>{fmtChg(data.totals.netChg)}</span></>}
-              </div>
-            </div>
-          </div>
-
-          {/* ===== 中信期货置顶（自媒体日报同款口径）===== */}
-          {data.citic && (
+          {/* ① 结论 */}
+          <ConclusionCard data={data} />
+          {/* ② 四品种箭头 */}
+          <VarietyArrows varieties={data.varieties} />
+          {/* ③ 中信 */}
+          {citic && (
             <div className="panel" style={{ marginBottom: 10, borderColor: 'var(--accent)' }}>
-              <h3>
-                🏦 中信期货 · 净空单总余额
-                <span className="page-tag">{data.citic.kind}</span>
-                <span className="page-tag">{data.citic.contractCount} 个合约合计</span>
-              </h3>
+              <h3>🏦 中信期货 · 全市场最大空头席位</h3>
               <div style={{ display: 'flex', alignItems: 'baseline', gap: 14, flexWrap: 'wrap' }}>
                 <div>
-                  <div style={{ fontSize: 26, fontWeight: 800 }} className={data.citic.netShort > 0 ? 'down' : 'up'}>
-                    {data.citic.netShort > 0 ? '净空 ' : '净多 '}{fmtInt(Math.abs(data.citic.netShort || data.citic.netLong))}
+                  <div style={{ fontSize: 26, fontWeight: 800 }} className={citic.netShort > 0 ? 'down' : 'up'}>
+                    {citic.netShort > 0 ? '净空 ' : '净多 '}{fmtInt(Math.abs(citic.netShort || citic.netLong))}
                     <small style={{ fontSize: 12, color: 'var(--muted)' }}> 手</small>
                   </div>
-                  <div className="note" style={{ fontSize: 11 }}>
-                    多单 {fmtInt(data.citic.long)} · 空单 {fmtInt(data.citic.short)}
-                    {data.citic.netChg != null && (
-                      <> · 今日<span className={netCls(-data.citic.netChg)}>{data.citic.netChg > 0 ? '加空 ' : '减空 '}{fmtInt(Math.abs(data.citic.netChg))} 手</span></>
-                    )}
-                  </div>
+                  <div className="note" style={{ fontSize: 11 }}>多单 {fmtInt(citic.long)} · 空单 {fmtInt(citic.short)}</div>
                 </div>
-                <div className="hint" style={{ flex: 1, minWidth: 220 }}>
-                  {data.citic.kindDesc}；席位为客户混合持仓，别把套保盘当砸盘、也别把投机盘当趋势。
+                <div style={{ fontSize: 13 }}>
+                  今日<span className={netCls(-citic.netChg)}>{citic.netChg > 0 ? '加空 ' : '减空 '}{fmtInt(Math.abs(citic.netChg))} 手</span>
+                  <span className="muted" style={{ fontSize: 11 }}>（投机/日内属性为主，别过度解读）</span>
                 </div>
-              </div>
-              {/* 分品种明细 */}
-              <div className="cards" style={{ marginTop: 8, marginBottom: 0 }}>
-                {(data.citic.detail || []).map((g) => (
-                  <div key={g.variety} style={{ background: 'var(--panel2)', borderRadius: 6, padding: '5px 9px' }}>
-                    <div className="muted" style={{ fontSize: 10, fontWeight: 700 }}>{g.variety} {VARIETY_NAMES[g.variety]}</div>
-                    <div style={{ fontSize: 13, fontWeight: 700 }} className={netCls(g.net)}>
-                      {g.net > 0 ? '净多 ' : '净空 '}{fmtInt(Math.abs(g.net))}
-                    </div>
-                    <div style={{ fontSize: 10, color: 'var(--muted)' }}>
-                      多 {fmtInt(g.long)} · 空 {fmtInt(g.short)} · {g.netChg > 0 ? '减空 ' : '加空 '}{fmtInt(Math.abs(g.netChg))}
-                    </div>
-                  </div>
-                ))}
               </div>
             </div>
           )}
-
-          {/* ===== 净空 Top / 净多 Top 双榜 ===== */}
-          <div className="row2">
-            {[
-              { key: 'short', title: '🧊 净空单 Top（空方席位）', rows: data.netShortTop, cls: 'down' },
-              { key: 'long', title: '🔥 净多单 Top（多方席位）', rows: data.netLongTop, cls: 'up' },
-            ].map((sec) => (
-              <div className="panel" key={sec.key}>
-                <h3>{sec.title}</h3>
-                <table className="tbl compact">
-                  <thead>
-                    <tr><th>会员</th><th>类型</th><th style={{ textAlign: 'right' }}>净额(手)</th><th style={{ textAlign: 'right' }}>日变化</th></tr>
-                  </thead>
-                  <tbody>
-                    {(sec.rows || []).map((m) => (
-                      <tr key={m.seat}>
-                        <td className="name">{m.seat}</td>
-                        <td><KindTag kind={m.kind} /></td>
-                        <td className={sec.cls} style={{ textAlign: 'right', fontWeight: 700 }}>{fmtInt(sec.key === 'short' ? m.netShort : m.netLong)}</td>
-                        <td className={netCls(sec.key === 'short' ? -m.netChg : m.netChg)} style={{ textAlign: 'right' }}>{fmtChg(m.netChg)}</td>
-                      </tr>
-                    ))}
-                    {!(sec.rows || []).length && <tr><td colSpan={4} className="muted">无</td></tr>}
-                  </tbody>
-                </table>
-              </div>
-            ))}
-          </div>
-
-          {/* ===== 全部会员明细（按净持仓绝对值排序）===== */}
-          <div className="panel">
-            <h3>全部上榜会员（前 20 口径 · 跨品种跨合约合计）</h3>
-            <table className="tbl compact">
-              <thead>
-                <tr><th>会员</th><th>类型</th><th style={{ textAlign: 'right' }}>多单</th><th style={{ textAlign: 'right' }}>空单</th><th style={{ textAlign: 'right' }}>净持仓</th><th style={{ textAlign: 'right' }}>净持仓日变化</th><th style={{ textAlign: 'right' }}>成交量</th></tr>
-              </thead>
-              <tbody>
-                {(data.members || []).map((m) => (
-                  <tr key={m.seat} className={m.seat === data.citic?.seat ? 'row-today' : ''}>
-                    <td className="name">{m.seat}{m.seat === data.citic?.seat && <small> · 重点关注</small>}</td>
-                    <td><KindTag kind={m.kind} /></td>
-                    <td style={{ textAlign: 'right' }}>{fmtInt(m.long)}</td>
-                    <td style={{ textAlign: 'right' }}>{fmtInt(m.short)}</td>
-                    <td className={netCls(m.net)} style={{ textAlign: 'right', fontWeight: 700 }}>{m.net > 0 ? '+' : ''}{fmtInt(m.net)}</td>
-                    <td className={netCls(m.netChg)} style={{ textAlign: 'right' }}>{fmtChg(m.netChg)}</td>
-                    <td className="muted" style={{ textAlign: 'right' }}>{fmtInt(m.volume)}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-
-          <div className="hint" style={{ marginTop: 4 }}>
-            {data.note} 净持仓 = 多单 − 空单（红=净多，绿=净空）；日变化 = 较上一交易日快照。
-          </div>
+          {/* ④ 极简趋势 */}
+          <MiniTrend />
+          {/* ⑤ 折叠明细 */}
+          <Details data={data} date={date} setDate={setDate} dates={dates} load={load} loading={loading} />
         </>
       )}
     </div>
