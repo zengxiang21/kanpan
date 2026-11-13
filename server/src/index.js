@@ -51,7 +51,7 @@ import { buildUsMapStats } from './usmap.js';
 import { getFng, getFearGreedAll } from './fng.js';
 import { getAlerts } from './alerts.js';
 import { ensureSeatSnapshot, buildSeatStats } from './seatflow.js';
-import { ensureFutuPosSnapshot, buildFutuPos, futuPosDates } from './futupos.js';
+import { ensureFutuPosSnapshot, buildFutuPos, futuPosDates, buildFutuTrend, getMainContract } from './futupos.js';
 // 别名导入：history.js 已导出 getKline（A股日K），重名会直接 SyntaxError 起不来
 import { getKline as getOuterKline, getQuote as getOuterQuote } from './futures.js';
 import { buildMarginSummary, buildLiquidationRisk } from './margin.js';
@@ -211,6 +211,24 @@ app.get('/api/seats/stats', async (req, res) => {
     const data = buildSeatStats();
     seatCache.at = Date.now();
     seatCache.data = data;
+    res.json(data);
+  } catch (e) {
+    res.status(502).json({ error: e.message });
+  }
+});
+
+// 期指持仓趋势（RPT_FUTU_NET_POSITION：单合约近N日多空合计+现货指数+基差，go-stock 同款主源）
+const futuTrendCache = new Map(); // key: variety|contract|days → { at, data }
+app.get('/api/futupos/trend', async (req, res) => {
+  try {
+    const variety = String(req.query.variety || 'IF').toUpperCase();
+    const days = Number(req.query.days) || 60;
+    const contract = String(req.query.contract || '').toUpperCase();
+    const key = variety + '|' + contract + '|' + days;
+    const hit = futuTrendCache.get(key);
+    if (hit && Date.now() - hit.at < 30 * 60_000) return res.json(hit.data);
+    const data = await buildFutuTrend(variety, { contract, days });
+    if (!data.error) futuTrendCache.set(key, { at: Date.now(), data });
     res.json(data);
   } catch (e) {
     res.status(502).json({ error: e.message });

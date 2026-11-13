@@ -22,13 +22,35 @@ const HEADERS = {
 
 // 中金所 4 个股指品种（国债 TS/TF/T 留扩展，v1 不做）
 const VARIETY_INFO = {
-  IF: { name: '沪深300', short: 'IF' },
-  IH: { name: '上证50', short: 'IH' },
-  IC: { name: '中证500', short: 'IC' },
-  IM: { name: '中证1000', short: 'IM' },
+  IF: { name: '沪深300', short: 'IF', secid: '1.000300' },
+  IH: { name: '上证50', short: 'IH', secid: '1.000016' },
+  IC: { name: '中证500', short: 'IC', secid: '1.000905' },
+  IM: { name: '中证1000', short: 'IM', secid: '1.000852' },
 };
 const VARIETY_ORDER = ['IF', 'IH', 'IC', 'IM'];
 const CFFEX_MARKET = '069001009';
+// 现货指数日线缓存（东财 NET_POSITION 自带的 CLOSE_PRICE/BASIS 只有 IF 正确，其余品种错填沪深300 收盘价，
+// 故基差与指数收盘一律用东财指数日 K 自算；go-stock 直接用该字段，IC/IM/IH 的基差是错的）
+const indexDailyCache = new Map(); // variety → { at, map: Map<yyyymmdd, close> }
+async function fetchIndexDaily(variety, days = 300) {
+  const meta = VARIETY_INFO[variety];
+  if (!meta) return new Map();
+  const hit = indexDailyCache.get(variety);
+  if (hit && Date.now() - hit.at < 3600_000) return hit.map;
+  const url = 'https://push2his.eastmoney.com/api/qt/stock/kline/get?secid=' + meta.secid
+    + '&fields1=f1,f2,f3&fields2=f51,f52,f53&klt=101&fqt=0&end=20500101&lmt=' + Math.min(days, 400);
+  try {
+    const r = await fetch(url, { headers: HEADERS, signal: AbortSignal.timeout(15000) });
+    const j = await r.json();
+    const map = new Map();
+    for (const line of j?.data?.klines || []) {
+      const f = String(line).split(',');
+      if (f.length >= 3) map.set(f[0].replace(/-/g, ''), +f[2]); // date, open, close
+    }
+    indexDailyCache.set(variety, { at: Date.now(), map });
+    return map;
+  } catch { return hit?.map || new Map(); }
+}
 
 // 席位属性（人工整理，参考公开资料；席位是客户混合持仓，分类仅供参考）
 const SEAT_KIND = {
@@ -76,6 +98,91 @@ const kindOf = (seat) => {
 const ymd = (day) => day.slice(0, 4) + '-' + day.slice(4, 6) + '-' + day.slice(6, 8);
 const num = (v) => (Number.isFinite(v) ? v : 0);
 const nz = (v) => (v == null ? null : v);
+
+/** 主力合约定位（RPT_FUTU_POSITIONCODE 的 IS_MAINCODE=1，缓存 1 小时；go-stock 同款做法） */
+const mainContractCache = new Map();
+export async function getMainContract(variety) {
+  const v = String(variety || '').toUpperCase();
+  if (!VARIETY_INFO[v]) return null;
+  const hit = mainContractCache.get(v);
+  if (hit && Date.now() < hit.exp) return hit.code;
+  try {
+    const url = DC + '?reportName=RPT_FUTU_POSITIONCODE&columns=ALL&pageSize=5&pageNumber=1&source=WEB&client=WEB&filter='
+      + encodeURIComponent('(TRADE_CODE="' + v + '")(IS_MAINCODE="1")');
+    const r = await fetch(url, { headers: HEADERS, signal: AbortSignal.timeout(12000) });
+    const j = await r.json();
+    const code = j?.result?.data?.[0]?.SECURITY_CODE || null;
+    if (code) mainContractCache.set(v, { code, exp: Date.now() + 3600_000 });
+    return code;
+  } catch { return hit?.code || null; }
+}
+
+/**
+ * 期指前20会员多空持仓趋势（RPT_FUTU_NET_POSITION，go-stock 同款主源）：
+ * 单合约一次请求返回近 N 个交易日，自带现货指数收盘价/涨跌/基差，无需逐日落盘。
+ * 注意：该报表按合约（SECURITY_CODE）查询，TRADE_CODE 过滤无效；趋势默认走主力合约口径。
+ */
+export async function buildFutuTrend(variety, opts = {}) {
+  const v = String(variety || '').toUpperCase();
+  if (!VARIETY_INFO[v]) return { error: '品种需为 IF/IH/IC/IM' };
+  const days = Math.min(Math.max(Number(opts.days) || 60, 5), 300);
+  let contract = String(opts.contract || '').toUpperCase();
+  if (contract && !contract.startsWith(v)) return { error: '合约与品种不匹配' };
+  if (!contract) {
+    contract = await getMainContract(v);
+    if (!contract) return { error: '主力合约定位失败' };
+  }
+  const filter = '(SECURITY_CODE="' + contract + '")';
+  const url = DC + '?reportName=RPT_FUTU_NET_POSITION&columns=ALL&pageSize=' + days + '&pageNumber=1&source=WEB&client=WEB'
+    + '&sortColumns=TRADE_DATE&sortTypes=-1&filter=' + encodeURIComponent(filter);
+  // 该品种当前全部挂牌合约（前端合约切换器用）
+  let contracts = [];
+  try {
+    const u2 = DC + '?reportName=RPT_FUTU_POSITIONCODE&columns=ALL&pageSize=20&pageNumber=1&source=WEB&client=WEB&filter='
+      + encodeURIComponent('(TRADE_CODE="' + v + '")');
+    const r2 = await fetch(u2, { headers: HEADERS, signal: AbortSignal.timeout(12000) });
+    const j2 = await r2.json();
+    contracts = (j2?.result?.data || []).map((x) => x.SECURITY_CODE).filter(Boolean).sort();
+  } catch { /* 合约列表可选 */ }
+  try {
+    const r = await fetch(url, { headers: HEADERS, signal: AbortSignal.timeout(15000) });
+    const j = await r.json();
+    const idxMap = await fetchIndexDaily(v, days + 10);
+    const rows = (j?.result?.data || []).map((x) => {
+      const date = String(x.TRADE_DATE || '').slice(0, 10).replace(/-/g, '');
+      const settle = x.SETTLE_PRICE ?? null;
+      const indexClose = idxMap.get(date) ?? null;
+      return {
+        date, settle,
+        long: nz(x.TOTAL_LONG_POSITION), short: nz(x.TOTAL_SHORT_POSITION),
+        net: nz(x.NET_POSITION), longChg: nz(x.LP_CHANGE_TOTAL), shortChg: nz(x.SP_CHANGE_TOTAL),
+        indexClose,
+        indexChg: null,
+        basis: indexClose != null && settle != null ? +(indexClose - settle).toFixed(2) : null,
+      };
+    }).reverse(); // 接口降序 → 升序
+    if (!rows.length) return { variety: v, contract, rows: [], note: '该合约无趋势数据' };
+    // 派生：连续加空/减空天数（净持仓 = 多-空；净持仓下降 = 净空扩大 = 加空倾向）
+    let streak = 0;
+    for (let i = rows.length - 1; i > 0; i--) {
+      const d = (rows[i].net ?? 0) - (rows[i - 1].net ?? 0);
+      if (i === rows.length - 1) streak = d < 0 ? -1 : d > 0 ? 1 : 0;
+      else if ((d < 0 ? -1 : d > 0 ? 1 : 0) === streak) streak = streak < 0 ? streak - 1 : streak + 1;
+      else break;
+    }
+    const last = rows[rows.length - 1];
+    return {
+      variety: v, name: VARIETY_INFO[v].name, contract, contracts, days: rows.length,
+      rows,
+      latest: last,
+      streak, // 正=连续净空收窄（减空）天数，负=连续净空扩大（加空）天数
+      streakText: streak <= -2 ? `连续 ${-streak} 日净空扩大（加空倾向）` : streak >= 2 ? `连续 ${streak} 日净空收窄（减空倾向）` : '无明显连续方向',
+      note: '前 20 会员口径（单合约）；现货指数收盘与基差由东财指数日 K 自算（基差=指数收盘−期货结算价，升水为正）；T 日盘后更新。',
+    };
+  } catch (e) {
+    return { error: e.message };
+  }
+}
 
 /** 中金所当前挂牌合约（RPT_FUTU_POSITIONCODE，自动发现，不硬编码） */
 async function fetchCffexContracts() {

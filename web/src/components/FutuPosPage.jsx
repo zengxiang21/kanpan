@@ -2,7 +2,8 @@
 // 东财数据中心 RPT_FUTU_DAILYPOSITION，IF/IH/IC/IM 全部挂牌合约的前 20 会员多单/空单持仓。
 // 对齐自媒体「中信期货净空单日报」口径：净空单余额（全部合约合计）+ 今日增减 + 分品种明细。
 // 方法论（净空单边际变化 > 绝对值、席位属性区分、量仓配合）见《机构多空单-方法论与竞品调研.md》。
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
+import * as echarts from 'echarts';
 import { api } from '../lib/api.js';
 
 const VARIETY_NAMES = { IF: '沪深300', IH: '上证50', IC: '中证500', IM: '中证1000' };
@@ -29,6 +30,141 @@ function defaultDate(dates) {
   return dates && dates.length ? dates[0] : '';
 }
 const fmtD = (d) => (d ? d.slice(4, 6) + '/' + d.slice(6, 8) : '');
+
+/** 期指多空趋势双图（v1.5，参照 go-stock FuturesPositionChart）：
+ *  上图 = 现货指数收盘价折线；下图 = 多单(红柱)/空单(绿柱) + 净持仓趋势线(黄，右轴)
+ *  数据：东财 RPT_FUTU_NET_POSITION（单合约近 N 日）+ 指数日 K 自算基差 */
+function FutuTrendChart({ rows, variety }) {
+  const ref = useRef(null);
+  const chart = useRef(null);
+  const dataKey = (rows || []).length + '_' + variety + '_' + (rows?.at(-1)?.date || '');
+  useEffect(() => {
+    if (!ref.current || !rows || !rows.length) return;
+    if (!chart.current) chart.current = echarts.init(ref.current);
+    const dates = rows.map((r) => r.date.slice(4, 6) + '/' + r.date.slice(6, 8));
+    const rowMap = new Map(rows.map((r) => [r.date, r]));
+    const idxLine = rows.map((r) => r.indexClose);
+    const hasIdx = idxLine.every((v) => v != null);
+    const topH = hasIdx ? '34%' : '0%';
+    chart.current.setOption({
+      animation: false,
+      tooltip: {
+        trigger: 'axis', confine: true, axisPointer: { type: 'cross' },
+        formatter: (ps) => {
+          const date = ps[0].name;
+          const full = dates[ps[0].dataIndex];
+          const r = rowMap.get(full) || {};
+          const line = (name, val, color) => `<span style="color:${color}">${name}：<b>${val}</b></span>`;
+          let html = `<b>${date}</b><br/>`;
+          if (hasIdx) html += line('指数收盘', r.indexClose ?? '—', '#58a6ff') + `<br/>`;
+          html += line('多单', r.long?.toLocaleString() ?? '—', '#ff5252') + '<br/>'
+            + line('空单', r.short?.toLocaleString() ?? '—', '#2ecc8f') + '<br/>'
+            + line('净持仓', (r.net ?? 0).toLocaleString(), '#e3b341') + '<br/>'
+            + `<span style="color:#8b949e">多单增减 ${r.longChg != null ? (r.longChg > 0 ? '+' : '') + r.longChg.toLocaleString() : '—'} · 空单增减 ${r.shortChg != null ? (r.shortChg > 0 ? '+' : '') + r.shortChg.toLocaleString() : '—'}</span><br/>`
+            + line('基差', r.basis != null ? (r.basis >= 0 ? '+' : '') + r.basis : '—', '#8b949e') + `（${r.basis >= 0 ? '升水' : '贴水'}）`;
+          return html;
+        },
+      },
+      axisPointer: { link: [{ xAxisIndex: 'all' }] },
+      grid: [
+        { left: 62, right: 62, top: 18, height: topH, containLabel: false },
+        { left: 62, right: 62, top: hasIdx ? '44%' : 18, bottom: 26, containLabel: false },
+      ],
+      xAxis: [
+        { type: 'category', data: dates, gridIndex: 0, show: !hasIdx, axisLabel: { fontSize: 10, color: '#8b949e', interval: Math.floor(dates.length / 8) } },
+        { type: 'category', data: dates, gridIndex: 1, axisLabel: { fontSize: 10, color: '#8b949e', interval: Math.floor(dates.length / 8) }, axisLine: { lineStyle: { color: '#30363d' } } },
+      ],
+      yAxis: [
+        { type: 'value', scale: true, gridIndex: 0, show: hasIdx, axisLabel: { fontSize: 10, color: '#58a6ff' }, splitLine: { show: false } },
+        { type: 'value', gridIndex: 1, axisLabel: { fontSize: 10, color: '#8b949e', formatter: (v) => (v / 10000).toFixed(1) + '万' }, splitLine: { lineStyle: { color: '#21262d' } } },
+        { type: 'value', gridIndex: 1, axisLabel: { fontSize: 10, color: '#e3b341' }, splitLine: { show: false } },
+      ],
+      series: [
+        ...(hasIdx ? [{
+          name: '现货指数', type: 'line', data: idxLine, xAxisIndex: 0, yAxisIndex: 0,
+          smooth: true, symbol: 'none', lineStyle: { color: '#58a6ff', width: 1.6 },
+        }] : []),
+        { name: '多单', type: 'bar', data: rows.map((r) => r.long), xAxisIndex: 1, yAxisIndex: 1, barMaxWidth: 8, itemStyle: { color: '#ff5252' } },
+        { name: '空单', type: 'bar', data: rows.map((r) => r.short), xAxisIndex: 1, yAxisIndex: 1, barMaxWidth: 8, itemStyle: { color: '#2ecc8f' } },
+        { name: '净持仓', type: 'line', data: rows.map((r) => r.net), xAxisIndex: 1, yAxisIndex: 2, smooth: true, symbol: 'none', lineStyle: { color: '#e3b341', width: 2 } },
+      ],
+    }, true);
+    const ro = () => chart.current?.resize();
+    window.addEventListener('resize', ro);
+    return () => window.removeEventListener('resize', ro);
+  }, [dataKey]); // eslint-disable-line react-hooks/exhaustive-deps
+  return <div ref={ref} style={{ width: '100%', height: hasIdxHeight(rows) }} />;
+}
+const hasIdxHeight = (rows) => ((rows || []).every((r) => r.indexClose != null) ? 380 : 240);
+
+/** 趋势区块：品种切换 + 合约/区间选择 + 双图 + 连续加减仓摘要 */
+function FutuTrend({ date }) {
+  const [variety, setVariety] = useState('IF');
+  const [days, setDays] = useState(60);
+  const [contract, setContract] = useState('');
+  const [data, setData] = useState(null);
+  const [loading, setLoading] = useState(false);
+  useEffect(() => {
+    setLoading(true);
+    api('futupos/trend?variety=' + variety + '&days=' + days + (contract ? '&contract=' + contract : ''))
+      .then((x) => setData(x))
+      .catch(() => setData(null))
+      .finally(() => setLoading(false));
+  }, [variety, days, contract]);
+  const latest = data?.latest;
+  const rows = data?.rows || [];
+  return (
+    <div className="panel">
+      <h3>
+        📈 多空持仓趋势
+        <span className="page-tag">{data?.contract || '主力合约'}口径</span>
+        <span className="page-tag">近 {rows.length} 个交易日</span>
+      </h3>
+      <div className="toolbar" style={{ flexWrap: 'wrap', gap: 6, marginBottom: 8 }}>
+        {['IF', 'IH', 'IC', 'IM'].map((v) => (
+          <button key={v} className={`chip ${variety === v ? 'on' : ''}`} onClick={() => { setVariety(v); setContract(''); }}>{v}</button>
+        ))}
+        <select className="date-select" value={contract} onChange={(e) => setContract(e.target.value)} title="默认主力合约，可切换其他挂牌合约">
+          <option value="">主力合约{data?.contract ? '（' + data.contract + '）' : ''}</option>
+          {(data?.contracts || []).map((c) => <option key={c} value={c}>{c}</option>)}
+        </select>
+        {[30, 60, 120].map((d) => (
+          <button key={d} className={`chip ${days === d ? 'on' : ''}`} onClick={() => setDays(d)}>{d}日</button>
+        ))}
+        {loading && <span className="muted" style={{ fontSize: 11 }}>加载中…</span>}
+      </div>
+      {data?.error && <div className="empty">{data.error}</div>}
+      {!data?.error && latest && (
+        <>
+          <div className="cards" style={{ marginBottom: 8 }}>
+            <div className="card">
+              <div className="k">净持仓（多−空）</div>
+              <div className={`v ${latest.net > 0 ? 'up' : 'down'}`} style={{ fontSize: 20 }}>{latest.net > 0 ? '净多 ' : '净空 '}{Math.abs(latest.net).toLocaleString()}<small>手</small></div>
+              <div className="note">多 {latest.long?.toLocaleString()} · 空 {latest.short?.toLocaleString()}</div>
+            </div>
+            <div className="card">
+              <div className="k">当日增减</div>
+              <div className="v" style={{ fontSize: 20, color: 'var(--text)' }}>{(latest.longChg ?? 0) >= 0 ? '+' : ''}{(latest.longChg ?? 0).toLocaleString()}<small>多</small></div>
+              <div className="note">空单 {(latest.shortChg ?? 0) >= 0 ? '+' : ''}{(latest.shortChg ?? 0).toLocaleString()} 手</div>
+            </div>
+            <div className="card">
+              <div className="k">基差（指数−期货）</div>
+              <div className={`v ${latest.basis >= 0 ? 'up' : 'down'}`} style={{ fontSize: 20 }}>{latest.basis != null ? (latest.basis >= 0 ? '+' : '') + latest.basis : '—'}</div>
+              <div className="note">{latest.basis >= 0 ? '升水（期指强于现货）' : '贴水（期指弱于现货）'} · 指数 {latest.indexClose?.toLocaleString() ?? '—'}</div>
+            </div>
+            <div className="card">
+              <div className="k">连续方向</div>
+              <div className="v" style={{ fontSize: 20, color: data.streak <= -2 ? 'var(--down)' : data.streak >= 2 ? 'var(--up)' : 'var(--muted)' }}>{data.streak ?? 0}</div>
+              <div className="note">{data.streakText}</div>
+            </div>
+          </div>
+          <FutuTrendChart rows={rows} variety={variety} />
+          <div className="hint" style={{ marginTop: 6 }}>{data.note} 柱=多/空单持仓，黄线=净持仓（右轴），蓝线=现货指数收盘。</div>
+        </>
+      )}
+    </div>
+  );
+}
 
 export default function FutuPosPage() {
   const [data, setData] = useState(null);
@@ -93,6 +229,9 @@ export default function FutuPosPage() {
               </div>
             </div>
           )}
+
+          {/* ===== 多空持仓趋势双图（v1.5）===== */}
+          <FutuTrend />
 
           {/* ===== 品种记分卡：前 20 会员多空合计 ===== */}
           <div className="cards">
