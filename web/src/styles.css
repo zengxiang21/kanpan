@@ -1493,3 +1493,12 @@ tr.clickable { cursor: pointer; }
 .yd-info { background: rgba(88,166,255,.12); color: #58a6ff; }
 .yd-warn { background: rgba(240,136,62,.15); color: #f0883e; }
 .yd-severe { background: rgba(248,81,73,.18); color: #f85151; border: 1px solid rgba(248,81,73,.4); }
+
+/* ═══ 国家队ETF页手机适配收尾（2026-11-13）═══ */
+@media (max-width: 768px) {
+  /* 面板标题里的口径徽章不许在词中间断行：手机媒体块给 .panel h3 的
+     overflow-wrap:anywhere 会继承进 .page-tag，把「开源项目」「篮子合计净资产」
+     劈成两半（实测 "开源项/目"、"篮子合计净资/产"）。nowrap 让徽章整体换行，
+     比词中间断裂可读得多。直接命中 .page-tag，特异性高于继承，无需争源码顺序。 */
+  .panel h3 .page-tag { overflow-wrap: normal; white-space: nowrap; }
+}

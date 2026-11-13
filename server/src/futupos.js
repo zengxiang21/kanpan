@@ -483,9 +483,9 @@ function buildSignal(totNet, netChg, citic, hasPrev, md = {}) {
     text = `前 20 净持仓基本走平（变化 ${dir.toLocaleString()} 手）——多空对峙${streakTxt}。${day3Txt}`;
   }
   if (citic) {
-    const c = citic.netChg;
-    if (c > 2000) text += ` 中信期货今日加空 ${c.toLocaleString()} 手（净空余额 ${citic.netShort.toLocaleString()} 手，投机/日内属性为主，别过度解读）。`;
-    else if (c < -2000) text += ` 中信期货今日减空 ${Math.abs(c).toLocaleString()} 手（净空余额 ${citic.netShort.toLocaleString()} 手）。`;
+    const c = citic.netChg; // = Δ(多单−空单) = Δ净持仓：>0 净空收窄=减空（利好），<0 净空扩大=加空（利空）
+    if (c > 2000) text += ` 中信期货今日减空 ${c.toLocaleString()} 手（净空余额 ${citic.netShort.toLocaleString()} 手，投机/日内属性为主，别过度解读）。`;
+    else if (c < -2000) text += ` 中信期货今日加空 ${Math.abs(c).toLocaleString()} 手（净空余额 ${citic.netShort.toLocaleString()} 手，投机/日内属性为主，别过度解读）。`;
   }
   return { level, text };
 }

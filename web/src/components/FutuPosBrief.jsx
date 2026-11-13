@@ -45,7 +45,7 @@ export default function FutuPosBrief({ mode = 'review' }) {
         前 20 净空 {fmtInt(Math.abs(data.totals?.net ?? 0))} 手
         {chg != null && <>（较昨日{chg > 0 ? '收窄' : '扩大'} {fmtInt(Math.abs(chg))} 手）</>}
         {md?.chg3 != null && <> · 近 3 日累计{md.chg3 > 0 ? '收窄' : '扩大'} {fmtInt(Math.abs(md.chg3))} 手</>}
-        {citic && <> · 中信期货{citic.netChg > 0 ? '加空' : '减空'} {fmtInt(Math.abs(citic.netChg))} 手（净空 {fmtInt(citic.netShort)}）</>}
+        {citic && <> · 中信期货{citic.netChg > 0 ? '减空' : '加空'} {fmtInt(Math.abs(citic.netChg))} 手（净空 {fmtInt(citic.netShort)}）</>}
       </div>
       {hint && <div className="hint" style={{ marginTop: 4 }}>→ 明日思路：{hint}</div>}
     </div>

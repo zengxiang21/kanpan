@@ -9,6 +9,16 @@ const wd = (d) => { try { const s = d.replace(/-/g,''); return WD[new Date(s.sli
 const fmtD = (d) => { const s = String(d).replace(/-/g,''); return s ? s.slice(4,6)+'/'+s.slice(6,8) : ''; };
 const vcls = (n) => n > 0 ? 'up' : n < 0 ? 'down' : 'muted';
 
+// 日期轴自适应（2026-11-13 手机适配）：按容器实际宽度算标签数，
+// 窄屏（手机 ~350px）还把 "2026-01-15" 缩成 "01-15"——固定 floor(len/6)
+// 在 375px 屏上 6 个全日期标签 ≈ 310px 会互相压字（实测重叠）。
+const axisDate = (el, len) => {
+  const w = Math.max(200, (el?.clientWidth || 900) - 76); // 扣除左右 grid 边距
+  const narrow = w < 420;
+  const per = Math.max(2, Math.floor(w / (narrow ? 38 : 60))); // 窄屏 MM-DD 标签 ≈38px / 全日期 ≈60px
+  return { interval: Math.max(1, Math.ceil(len / per) - 1), narrow };
+};
+
 // 持仓规模 ECharts 面积图（带日期轴/纵轴/悬停 tooltip/缩放）
 function MvChart({ daily, peakDate }) {
   const ref = useRef(null);
@@ -26,9 +36,10 @@ function MvChart({ daily, peakDate }) {
     const hsOk = hsRaw.every((v) => v > 0) && hsRaw.length === daily.length;
     const hsLine = hsOk ? daily.map((d, i) => +((d.hs300 / hsRaw[0]) * vals[0]).toFixed(0)) : null;
     const hsFirst = hsOk ? hsRaw[0] : null;
+    const ax = axisDate(ref.current, dates.length);
     chart.current.setOption({
       tooltip: {
-        trigger: 'axis',
+        trigger: 'axis', confine: true,
         formatter: (ps) => {
           const rows = ps.map((p) => p.seriesName === '沪深300'
             ? `<span style="color:#f0883e">沪深300：${hsRaw[p.dataIndex]} 点</span>`
@@ -36,14 +47,14 @@ function MvChart({ daily, peakDate }) {
           return `<b>${ps[0].name}</b><br/>` + rows.join('<br/>');
         },
       },
-      grid: { left: 60, right: 16, top: 20, bottom: 24 },
-      xAxis: { type: 'category', data: dates, axisLabel: { fontSize: 10, color: '#8a8a8a', interval: Math.floor(dates.length / 6) }, axisLine: { lineStyle: { color: '#333' } } },
+      grid: { left: 60, right: 16, top: 30, bottom: 24 },
+      xAxis: { type: 'category', data: dates, axisLabel: { fontSize: 10, color: '#8a8a8a', interval: ax.interval, ...(ax.narrow ? { formatter: (v) => v.slice(5) } : {}) }, axisLine: { lineStyle: { color: '#333' } } },
       yAxis: { type: 'value', name: '亿', nameTextStyle: { fontSize: 10, color: '#8a8a8a' }, axisLabel: { fontSize: 10, color: '#8a8a8a', formatter: (v) => (v / 10000).toFixed(1) + '万' }, splitLine: { lineStyle: { color: '#1a1a2e' } } },
       series: [{
         type: 'line', data: vals, smooth: true, symbol: 'none', name: '持仓规模',
         lineStyle: { color: '#38bdf8', width: 2 },
         areaStyle: { color: { type: 'linear', x: 0, y: 0, x2: 0, y2: 1, colorStops: [{ offset: 0, color: 'rgba(56,189,248,.25)' }, { offset: 1, color: 'rgba(56,189,248,.02)' }] } },
-        markPoint: peakIdx >= 0 ? { data: [{ coord: [dates[peakIdx], vals[peakIdx]], value: vals[peakIdx] + ' 亿' }], symbolSize: 42, label: { fontSize: 10, formatter: '{c}' }, itemStyle: { color: '#f0883e' } } : undefined,
+        markPoint: peakIdx >= 0 ? { data: [{ coord: [dates[peakIdx], vals[peakIdx]], value: vals[peakIdx] + ' 亿' }], symbolSize: 34, label: { fontSize: 10, formatter: '{c}' }, itemStyle: { color: '#f0883e' } } : undefined,
       },
       ...(hsLine ? [{
         type: 'line', data: hsLine, smooth: true, symbol: 'none', name: '沪深300',
@@ -58,21 +69,28 @@ function MvChart({ daily, peakDate }) {
   return <div ref={ref} style={{ width: '100%', height: 220 }} />;
 }
 
-// 净申购 ECharts 柱状图（红正绿负，带日期轴/tooltip）
+// 净申购 ECharts 柱状图（红正绿负，带日期轴/tooltip/区间切换）
+// 2026-11-13 手机端重做：固定 250 根柱挤在手机 ~280px 绘图区，每根仅 ~1px、
+// 又细又点不中（用户反馈「不好看、不好点击、柱子太小」）→ 加区间切换
+// （默认近3月，柱宽自动变胖）+ 柱圆角 + 阴影式 axisPointer 提升点击手感。
+const NET_RANGES = [[21, '近1月'], [62, '近3月'], [123, '近半年'], [250, '近1年']];
 function NetChart({ daily }) {
   const ref = useRef(null);
   const chart = useRef(null);
-  const dataKey = daily.length + '_' + (daily.at(-1)?.date || '') + '_' + (daily[0]?.netYi || 0);
+  const [range, setRange] = useState(62);
+  const rows = daily.slice(-range);
+  const dataKey = range + '_' + rows.length + '_' + (rows.at(-1)?.date || '') + '_' + (rows[0]?.netYi || 0);
   useEffect(() => {
-    if (!ref.current || !daily.length) return;
+    if (!ref.current || !rows.length) return;
     if (!chart.current) chart.current = echarts.init(ref.current);
-    const dates = daily.map((d) => d.date.replace(/(\d{4})(\d{2})(\d{2})/, '$1-$2-$3'));
-    const vals = daily.map((d) => d.netYi);
-    const rowMap = new Map(daily.map((d) => [d.date, d]));
+    const dates = rows.map((d) => d.date.replace(/(\d{4})(\d{2})(\d{2})/, '$1-$2-$3'));
+    const vals = rows.map((d) => d.netYi);
+    const rowMap = new Map(rows.map((d) => [d.date, d]));
     const sc = (x) => (x == null ? '—' : x);
+    const axNet = axisDate(ref.current, dates.length);
     chart.current.setOption({
       tooltip: {
-        trigger: 'axis', confine: true,
+        trigger: 'axis', confine: true, axisPointer: { type: 'shadow' },
         formatter: (ps) => {
           const p = ps[0];
           const d = rowMap.get(p.name.replace(/-/g, '')) || {};
@@ -93,29 +111,40 @@ function NetChart({ daily }) {
         },
       },
       grid: { left: 60, right: 16, top: 20, bottom: 24 },
-      xAxis: { type: 'category', data: dates, axisLabel: { fontSize: 10, color: '#8a8a8a', interval: Math.floor(dates.length / 6) }, axisLine: { lineStyle: { color: '#333' } } },
+      xAxis: { type: 'category', data: dates, axisLabel: { fontSize: 10, color: '#8a8a8a', interval: axNet.interval, ...(axNet.narrow ? { formatter: (v) => v.slice(5) } : {}) }, axisLine: { lineStyle: { color: '#333' } } },
       yAxis: { type: 'value', name: '亿', nameTextStyle: { fontSize: 10, color: '#8a8a8a' }, axisLabel: { fontSize: 10, color: '#8a8a8a' }, splitLine: { lineStyle: { color: '#1a1a2e' } } },
       series: [{
         type: 'bar',
         data: vals.map((v, i) => {
-          const st = daily[i]?.strength || 0;
+          const st = rows[i]?.strength || 0;
           return {
             value: v,
             itemStyle: {
               color: v >= 0 ? (st >= 80 ? 'rgba(255,88,19,.95)' : 'rgba(248,81,73,.72)') : (st >= 80 ? 'rgba(46,204,143,.95)' : 'rgba(46,204,143,.65)'),
+              // 圆角方向跟随柱的朝向：正柱圆顶、负柱圆底
+              borderRadius: v >= 0 ? [3, 3, 0, 0] : [0, 0, 3, 3],
               borderColor: st >= 80 ? 'rgba(255,255,255,.55)' : 'transparent',
               borderWidth: st >= 80 ? 1 : 0,
             },
           };
         }),
-        barMaxWidth: 12,
+        barMaxWidth: 22,
       }],
     }, true);
     const ro = () => chart.current?.resize();
     window.addEventListener('resize', ro);
     return () => { window.removeEventListener('resize', ro); };
   }, [dataKey]); // eslint-disable-line react-hooks/exhaustive-deps
-  return <div ref={ref} style={{ width: '100%', height: 220 }} />;
+  return (
+    <>
+      <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 4 }}>
+        {NET_RANGES.map(([n, t]) => (
+          <button key={t} className={'mini' + (range === n ? ' active-mini' : '')} onClick={() => setRange(n)} style={{ padding: '2px 10px', fontSize: 11 }}>{t}</button>
+        ))}
+      </div>
+      <div ref={ref} style={{ width: '100%', height: 220 }} />
+    </>
+  );
 }
 
 // 每日份额变化 ECharts（亿份；tooltip 交叉引用当日净申购额；120 日窗口）
@@ -131,6 +160,7 @@ function DeltaChart({ delta, daily }) {
     const dates = rows.map((d) => d.date.replace(/(\d{4})(\d{2})(\d{2})/, '$1-$2-$3'));
     const vals = rows.map((d) => d.deltaYi);
     const sc = (x) => (x == null ? '—' : x);
+    const axDelta = axisDate(ref.current, dates.length);
     chart.current.setOption({
       tooltip: {
         trigger: 'axis', confine: true,
@@ -143,7 +173,7 @@ function DeltaChart({ delta, daily }) {
         },
       },
       grid: { left: 56, right: 12, top: 16, bottom: 24 },
-      xAxis: { type: 'category', data: dates, axisLabel: { fontSize: 10, color: '#8a8a8a', interval: Math.floor(dates.length / 5) }, axisLine: { lineStyle: { color: '#333' } } },
+      xAxis: { type: 'category', data: dates, axisLabel: { fontSize: 10, color: '#8a8a8a', interval: axDelta.interval, ...(axDelta.narrow ? { formatter: (v) => v.slice(5) } : {}) }, axisLine: { lineStyle: { color: '#333' } } },
       yAxis: { type: 'value', name: '亿份', nameTextStyle: { fontSize: 10, color: '#8a8a8a' }, axisLabel: { fontSize: 10, color: '#8a8a8a' }, splitLine: { lineStyle: { color: '#1a1a2e' } } },
       series: [{
         type: 'bar',
@@ -172,6 +202,7 @@ function JiaCangChart({ jiacang }) {
     const dates = rows.map((r) => r.date.replace(/(\d{4})(\d{2})(\d{2})/, '$1-$2-$3'));
     const vals = rows.map((r) => r.idx);
     const last = vals.at(-1);
+    const axJc = axisDate(ref.current, dates.length);
     chart.current.setOption({
       tooltip: {
         trigger: 'axis', confine: true,
@@ -183,7 +214,7 @@ function JiaCangChart({ jiacang }) {
         },
       },
       grid: { left: 50, right: 12, top: 16, bottom: 24 },
-      xAxis: { type: 'category', data: dates, axisLabel: { fontSize: 10, color: '#8a8a8a', interval: Math.floor(dates.length / 5) }, axisLine: { lineStyle: { color: '#333' } } },
+      xAxis: { type: 'category', data: dates, axisLabel: { fontSize: 10, color: '#8a8a8a', interval: axJc.interval, ...(axJc.narrow ? { formatter: (v) => v.slice(5) } : {}) }, axisLine: { lineStyle: { color: '#333' } } },
       yAxis: { type: 'value', scale: true, axisLabel: { fontSize: 10, color: '#8a8a8a' }, splitLine: { lineStyle: { color: '#1a1a2e' } } },
       series: [{
         type: 'line', data: vals, smooth: true, symbol: 'none',
@@ -249,10 +280,11 @@ export default function NatEtfBoard() {
     if (!ltRef.current || !navSeries.length) return;
     if (!ltChart.current) ltChart.current = echarts.init(ltRef.current);
     const dates = navSeries.map((x) => x.date);
+    const axLt = axisDate(ltRef.current, dates.length);
     ltChart.current.setOption({
-      tooltip: { trigger: 'axis', formatter: (ps) => { const p = ps[0]; return '<b>' + p.name + '</b><br/>篮子合计净资产：<b>' + p.value + ' 亿</b>'; } },
+      tooltip: { trigger: 'axis', confine: true, formatter: (ps) => { const p = ps[0]; return '<b>' + p.name + '</b><br/>篮子合计净资产：<b>' + p.value + ' 亿</b>'; } },
       grid: { left: 70, right: 16, top: 30, bottom: 30 },
-      xAxis: { type: 'category', data: dates, axisLabel: { fontSize: 10, color: '#8a8a8a', interval: Math.floor(dates.length / 8), rotate: 30 }, axisLine: { lineStyle: { color: '#333' } } },
+      xAxis: { type: 'category', data: dates, axisLabel: { fontSize: 10, color: '#8a8a8a', interval: axLt.interval, rotate: 30 }, axisLine: { lineStyle: { color: '#333' } } },
       yAxis: { type: 'value', name: '亿元', axisLabel: { fontSize: 10, color: '#8a8a8a', formatter: (v) => v >= 10000 ? (v / 10000).toFixed(1) + '万' : v }, splitLine: { lineStyle: { color: '#1a1a2e' } } },
       series: [{ type: 'bar', data: navSeries.map((x) => x.navYi),
         itemStyle: { color: { type: 'linear', x: 0, y: 0, x2: 0, y2: 1, colorStops: [{ offset: 0, color: 'rgba(56,189,248,.7)' }, { offset: 1, color: 'rgba(56,189,248,.15)' }] } },
@@ -263,6 +295,17 @@ export default function NatEtfBoard() {
     window.addEventListener('resize', ro);
     return () => { window.removeEventListener('resize', ro); };
   }, [data?.holdings?.navSeries]);
+
+  // 手机端（≤768px）：外部参考 iframe 改为「新窗口按钮 + 默认折叠的懒加载嵌入」。
+  // hook 必须在下方提前 return 之前声明（hooks 顺序纪律）。
+  const [isMobile, setIsMobile] = useState(() => typeof window !== 'undefined' && window.matchMedia('(max-width: 768px)').matches);
+  const [refOpen, setRefOpen] = useState(false);
+  useEffect(() => {
+    const mq = window.matchMedia('(max-width: 768px)');
+    const fn = (e) => setIsMobile(e.matches);
+    if (mq.addEventListener) mq.addEventListener('change', fn); else mq.addListener(fn);
+    return () => { if (mq.removeEventListener) mq.removeEventListener('change', fn); else mq.removeListener(fn); };
+  }, []);
 
   if (err) return <div className="natetf"><div className="empty">{err}</div></div>;
   if (!data) return <div className="natetf"><div className="empty">加载中…</div></div>;
@@ -293,20 +336,35 @@ export default function NatEtfBoard() {
 
   return (
     <div className="natetf">
-      {/* ═══ 外部参考：wj624/national-team-etf-flow（iframe 嵌入 + 新窗口兜底）═══ */}
+      {/* ═══ 外部参考：wj624/national-team-etf-flow（手机=按钮+懒加载折叠；桌面=iframe 嵌入）═══ */}
       <div className="panel" style={{ marginBottom: 12 }}>
         <h3>🌐 外部参考 · national-team-etf-flow<span className="page-tag">wj624 开源项目</span>
-          <a href="https://wj624.github.io/national-team-etf-flow/" target="_blank" rel="noreferrer" style={{ marginLeft: 8, fontSize: 11 }}>在新窗口打开 ↗</a>
+          {!isMobile && <a href="https://wj624.github.io/national-team-etf-flow/" target="_blank" rel="noreferrer" style={{ marginLeft: 8, fontSize: 11 }}>在新窗口打开 ↗</a>}
         </h3>
-        <iframe src="https://wj624.github.io/national-team-etf-flow/" title="national-team-etf-flow" loading="lazy" style={{ width: '100%', height: 640, border: '1px solid var(--border)', borderRadius: 6, background: '#fff' }} />
-        <div className="hint" style={{ fontSize: 10 }}>若上方空白（对方站点禁止被嵌入），点右上角“在新窗口打开”。本站数据与之口径可能不同，以各自页面为准。</div>
+        {isMobile ? (
+          <>
+            {/* 手机：外站未适配窄屏（嵌入后内部自带横向滚动、KPI 挤压），iframe 高 640 还霸占整个首屏，
+                把置顶的「每日净申购」顶出视野——改为醒目的新窗口按钮 + 默认折叠的懒加载嵌入。 */}
+            <a href="https://wj624.github.io/national-team-etf-flow/" target="_blank" rel="noreferrer" style={{ display: 'block', textAlign: 'center', padding: '9px 10px', border: '1px solid var(--accent)', borderRadius: 8, color: 'var(--accent)', fontWeight: 600, fontSize: 13, textDecoration: 'none' }}>🔗 在新窗口打开完整看板 ↗</a>
+            <details onToggle={(e) => { if (e.target.open) setRefOpen(true); }} style={{ marginTop: 8 }}>
+              <summary style={{ cursor: 'pointer', fontSize: 12, color: 'var(--muted)', padding: '6px 0' }}>📱 展开内嵌视图（外站未适配手机屏，推荐用上面按钮）</summary>
+              {refOpen && <iframe src="https://wj624.github.io/national-team-etf-flow/" title="national-team-etf-flow" loading="lazy" style={{ width: '100%', height: 520, border: '1px solid var(--border)', borderRadius: 6, background: '#fff' }} />}
+            </details>
+            <div className="hint" style={{ fontSize: 10 }}>对方站点未适配窄屏，嵌入视图内部会出现横向滚动；本站数据与之口径可能不同，以各自页面为准。</div>
+          </>
+        ) : (
+          <>
+            <iframe src="https://wj624.github.io/national-team-etf-flow/" title="national-team-etf-flow" loading="lazy" style={{ width: '100%', height: 640, border: '1px solid var(--border)', borderRadius: 6, background: '#fff' }} />
+            <div className="hint" style={{ fontSize: 10 }}>若上方空白（对方站点禁止被嵌入），点 <a href="https://wj624.github.io/national-team-etf-flow/" target="_blank" rel="noreferrer">在新窗口打开</a>。本站数据与之口径可能不同，以各自页面为准。</div>
+          </>
+        )}
       </div>
 
       {/* ═══ ⓪ 每日净申购（用户要求置顶，2026-11-07）═══ */}
       <div className="panel" style={{ marginBottom: 12 }}>
-        <h3>每日净申购 / 赎回<span className="page-tag">近一年 · 点柱看逐日明细</span></h3>
+        <h3>每日净申购 / 赎回<span className="page-tag">区间可切换 · 点柱看逐日明细</span></h3>
         <NetChart daily={daily.slice(-250)} />
-        <div className="hint">点任意柱 = 当日全明细（净额 / 申赎家数 / 协同 / 强度 / 规模 / 累计）。白边高亮柱 = 强信号日（强度≥80）。协同 = 当日申购的 ETF 数占比（≥70% 强协同）；强度 = 净申购额×协同度×家数+逆势托底（0-100 分）。大额净申购 + 指数急跌 = 国家队抄底信号。</div>
+        <div className="hint">上方按钮切换区间（默认近3月，柱更宽更好点）。点任意柱 = 当日全明细（净额 / 申赎家数 / 协同 / 强度 / 规模 / 累计）。白边高亮柱 = 强信号日（强度≥80）。协同 = 当日申购的 ETF 数占比（≥70% 强协同）；强度 = 净申购额×协同度×家数+逆势托底（0-100 分）。大额净申购 + 指数急跌 = 国家队抄底信号。</div>
       </div>
 
       {/* ═══ 盘中实时（60 秒刷新：分时定调 / 放量倍数 / 脉冲流水 / 实时行情条）═══ */}

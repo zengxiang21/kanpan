@@ -57,7 +57,7 @@ function ConclusionCard({ data }) {
   }
   const citic = data?.citic;
   const citicTxt = citic
-    ? `中信期货（最大空头席位）今日${citic.netChg > 0 ? '加空' : '减空'} ${fmtInt(Math.abs(citic.netChg))} 手，净空 ${fmtInt(citic.netShort)} 手`
+    ? `中信期货（最大空头席位）今日${citic.netChg > 0 ? '减空' : '加空'} ${fmtInt(Math.abs(citic.netChg))} 手，净空 ${fmtInt(citic.netShort)} 手`
     : '';
   return (
     <div className="panel" style={{ marginBottom: 10, textAlign: 'center', padding: '18px 14px', borderColor: tone === 'up' ? 'var(--up)' : tone === 'down' ? 'var(--down)' : 'var(--border)' }}>
@@ -243,6 +243,19 @@ function Details({ data, date, setDate, dates, load, loading }) {
             {loading && <span className="muted" style={{ fontSize: 11 }}>加载中…</span>}
             <span className="muted" style={{ fontSize: 11 }}>{sig?.text}</span>
           </div>
+          {/* 结论怎么算的（推导过程透明化） */}
+          <div className="panel" style={{ background: 'var(--panel2)', marginBottom: 8 }}>
+            <h3>🧮 结论怎么算的</h3>
+            <div style={{ fontSize: 12, lineHeight: 1.9 }}>
+              <div><b>净持仓</b> = 多单 − 空单（今天前 20 全部席位：{fmtInt(data?.totals?.long)} − {fmtInt(data?.totals?.short)} = {fmtInt(data?.totals?.net)}，即净空 {fmtInt(Math.abs(data?.totals?.net ?? 0))} 手）</div>
+              <div><b>较昨日</b> = 今日净持仓 − 昨日存档净持仓 = {fmtInt(data?.totals?.net)} − ({fmtInt(data?.recent?.[1]?.net ?? '—')}) = <span className={netCls(data?.totals?.netChg)}>{fmtChg(data?.totals?.netChg)}</span>（正=净空收窄=回补倾向）</div>
+              <div><b>回补/减仓判定</b>：较昨日收窄 ≥1000 手 → 回补；扩大 ≥1000 手 → 减仓；之间 → 小幅</div>
+              <div><b>近 3 日累计</b> = 今日净持仓 − 3 个存档前的净持仓（{fmtD(data?.recent?.[3]?.date)}）= {fmtChg(data?.multiDay?.chg3)}</div>
+              <div><b>大盘/小盘</b>：IF+IH（大盘）净空变化 {(byCode(data, 'IF') + byCode(data, 'IH'))} 手 vs IC+IM（小盘）{(byCode(data, 'IC') + byCode(data, 'IM'))} 手，差 ≥1000 手即判定集中方向</div>
+              <div><b>中信期货</b>：Δ净持仓 = Δ多单 − Δ空单 = {fmtChg(data?.citic?.longChg)} − ({fmtChg(data?.citic?.shortChg)}) = <span className={netCls(data?.citic?.netChg)}>{fmtChg(data?.citic?.netChg)}</span>（正=净空收窄=减空，负=净空扩大=加空）</div>
+              <div className="muted" style={{ marginTop: 4 }}>口径：交易所只公布前 20 名会员；空单是股票多头的对冲（也可能是投机做空）；单日增减噪声大，故同时看近 3 日累计与连续天数。</div>
+            </div>
+          </div>
           {/* 近 8 日存档（按前几天数据判断的依据） */}
           {(data?.recent || []).length > 1 && (
             <div className="panel" style={{ marginBottom: 8 }}>
@@ -347,6 +360,12 @@ function Details({ data, date, setDate, dates, load, loading }) {
   );
 }
 
+const fmtD = (d) => (d ? d.slice(4, 6) + '/' + d.slice(6, 8) : '—');
+const byCode = (data, code) => {
+  const v = (data?.varieties || []).find((x) => x.code === code);
+  return v?.netChg != null ? (v.netChg > 0 ? '+' : '') + v.netChg.toLocaleString() : '—';
+};
+
 const KIND_CLS = {
   '投机/日内': { background: 'rgba(240,136,62,.12)', color: '#f0883e' },
   '套保/机构': { background: 'rgba(88,166,255,.12)', color: '#58a6ff' },
@@ -414,7 +433,7 @@ export default function FutuPosPage() {
                   <div className="note" style={{ fontSize: 11 }}>多单 {fmtInt(citic.long)} · 空单 {fmtInt(citic.short)}</div>
                 </div>
                 <div style={{ fontSize: 13 }}>
-                  今日<span className={netCls(-citic.netChg)}>{citic.netChg > 0 ? '加空 ' : '减空 '}{fmtInt(Math.abs(citic.netChg))} 手</span>
+                  今日<span className={netCls(citic.netChg)}>{citic.netChg > 0 ? '减空 ' : '加空 '}{fmtInt(Math.abs(citic.netChg))} 手</span>
                   <span className="muted" style={{ fontSize: 11 }}>（投机/日内属性为主，别过度解读）</span>
                 </div>
               </div>
