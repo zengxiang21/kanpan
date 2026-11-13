@@ -51,6 +51,7 @@ import { buildUsMapStats } from './usmap.js';
 import { getFng, getFearGreedAll } from './fng.js';
 import { getAlerts } from './alerts.js';
 import { ensureSeatSnapshot, buildSeatStats } from './seatflow.js';
+import { ensureFutuPosSnapshot, buildFutuPos, futuPosDates } from './futupos.js';
 // 别名导入：history.js 已导出 getKline（A股日K），重名会直接 SyntaxError 起不来
 import { getKline as getOuterKline, getQuote as getOuterQuote } from './futures.js';
 import { buildMarginSummary, buildLiquidationRisk } from './margin.js';
@@ -211,6 +212,18 @@ app.get('/api/seats/stats', async (req, res) => {
     seatCache.at = Date.now();
     seatCache.data = data;
     res.json(data);
+  } catch (e) {
+    res.status(502).json({ error: e.message });
+  }
+});
+
+// 期指会员多空持仓（中信期货等重点机构净空单/净多单；东财数据中心，T 日盘后落盘）
+app.get('/api/futupos', async (req, res) => {
+  try {
+    const date = String(req.query.date || '');
+    if (date && !/^\d{8}$/.test(date)) return res.status(400).json({ error: 'date 需为 yyyyMMdd' });
+    if (!date && state.tradingDay) await ensureFutuPosSnapshot(state.tradingDay).catch(() => {});
+    res.json(buildFutuPos(date || undefined));
   } catch (e) {
     res.status(502).json({ error: e.message });
   }
@@ -1595,6 +1608,18 @@ app.listen(PORT, '0.0.0.0', () => {
       if (margin?.date) captureLiquidityDay(margin, liquidation, treasury);
     } catch { /* 抓取失败下轮重试 */ }
   }, 30 * 60_000);
+  // ===== 期指会员多空持仓每日快照（机构多空单页数据源）=====
+  // 东财 T 日约 15:30-18:00 更新；收盘后（15:40 起）每 15 分钟试拉，落盘即止。
+  setInterval(async () => {
+    try {
+      const day = state.tradingDay;
+      if (!day) return;
+      const bjMin = Number(new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Shanghai', hour: '2-digit', minute: '2-digit', hour12: false })
+        .format(new Date()).split(':').reduce((h, m) => Number(h) * 60 + Number(m)));
+      if (bjMin >= 940) await ensureFutuPosSnapshot(day).catch(() => {});
+    } catch { /* 抓取失败下轮重试 */ }
+  }, 15 * 60_000);
+
   // ===== 9:25 作战单自动定稿 + 竞价 Top3 推送（2026-11-06 用户授权自动化）=====
   // 此前定稿必须手动点按钮——早上忙起来忘点 = 全天没有作战单，整条"定稿→验证"链断掉。
   // 现为：auction_end/open 窗口 + 数据就绪即自动定稿（幂等，失败 30 秒后重试）；

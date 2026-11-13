@@ -29,6 +29,7 @@ import ScanPage from './components/ScanPage.jsx';
 import ReviewPage from './components/ReviewPage.jsx';
 import KnowledgePage from './components/KnowledgePage.jsx';
 import BattlePage from './components/BattlePage.jsx';
+import FutuPosPage from './components/FutuPosPage.jsx';
 
 // ---------- 完整模式：原 18 项，一行未删 ----------
 export const MENU_CLASSIC = [
@@ -66,6 +67,7 @@ export const MENU_CLASSIC = [
     group: '复盘与学习',
     items: [
       { key: 'review', label: '收盘复盘', comp: ReviewPage },
+      { key: 'futupos', label: '机构多空', comp: FutuPosPage },
       { key: 'knowledge', label: '超短知识库', comp: KnowledgePage },
     ],
   },
@@ -204,6 +206,16 @@ export const PAGES = [
       { key: 'review', label: '收盘复盘', comp: ReviewPage, alias: 'review' },
       { key: 'knowledge', label: '超短知识库', comp: KnowledgePage, alias: 'knowledge', hint: '内部 10 个子 tab 全部保留' },
     ],
+  },
+  {
+    key: 'futupos',
+    label: '机构多空',
+    short: '多空',
+    icon: '🏦',
+    desc: '期指会员多空持仓 · 中信期货净空单日报口径',
+    single: true,
+    comp: FutuPosPage,
+    defaultTab: 'main',
   },
 ];
 
