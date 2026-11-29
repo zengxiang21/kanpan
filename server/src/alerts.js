@@ -162,6 +162,20 @@ export async function runAlertEngine(state, phase = 'open') {
         body: `期货极端砸盘${leadTxt} → 严禁抄底 ${f.etfName}(${f.etfCode})，立即防守`,
       });
     } else {
+      const bucket2m = Math.floor(Date.now() / 120_000);
+      if (f.surge1m != null && f.surge1m >= 0.45 && (f.lagGap == null || f.lagGap >= 0.25)) {
+        fire(`fut_surge1m_${f.short}_${bucket2m}`, {
+          type: 'futures', level: 'hot', priority: 'critical', code: f.code, name: f.name,
+          title: `⚡ ${f.name}(${f.short}) 1分钟急拉 +${f.surge1m}%！`,
+          body: `期货 +${f.pct}% vs ${f.etfName} ${f.etfPct != null ? (f.etfPct >= 0 ? '+' : '') + f.etfPct + '%' : '—'}（未跟上 ${f.lagGap != null ? '+' + f.lagGap + '%' : '—'}）→ 立刻看 ${f.etfName}(${f.etfCode})`,
+        });
+      } else if (f.surge3m != null && f.surge3m >= 0.85 && (f.lagGap == null || f.lagGap >= 0.4)) {
+        fire(`fut_surge3m_${f.short}_${bucket2m}`, {
+          type: 'futures', level: 'hot', priority: 'critical', code: f.code, name: f.name,
+          title: `⚡ ${f.name}(${f.short}) 3分钟急拉 +${f.surge3m}%！`,
+          body: `期货 +${f.pct}% vs ${f.etfName} ${f.etfPct != null ? (f.etfPct >= 0 ? '+' : '') + f.etfPct + '%' : '—'} → 关注 ${f.etfName}(${f.etfCode})`,
+        });
+      }
       if (f.leadPct != null && f.leadPct >= 1.5 && f.pct >= 1.5) {
         fire(`fut_lead_${f.short}_${tick?.tradingDay}`, {
           type: 'futures', level: 'warn', priority: 'normal', code: f.code, name: f.name,
