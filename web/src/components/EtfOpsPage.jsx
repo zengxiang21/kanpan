@@ -51,7 +51,16 @@ export default function EtfOpsPage({ onOpenStock }) {
   const [d, setD] = useState(null);
   const [tab, setTab] = useState('rotation');
   const [sleeve, setSleeve] = useState('全部');
-  const [baseMode, setBaseMode] = useState('timing'); // timing=逆向乖离择时(10~40%) | perm=改良永久(4×25%) | rp=全天候风险平价
+  const [baseMode, setBaseMode] = useState('timing'); // timing=乖离择时(10~40%) | perm=等权25% | rp=风险平价
+  const [acctStage, setAcctStage] = useState('new'); // new=首次建仓/新资金 | hold=已有持仓维护
+  const [budgetWan, setBudgetWan] = useState(() => {
+    try { const v = Number(localStorage.getItem('kanpan_cs_budget_wan')); return v > 0 ? v : 10; } catch { return 10; }
+  });
+  const saveBudget = (v) => {
+    const n = Math.max(0.5, Math.min(10000, Number(v) || 10));
+    setBudgetWan(n);
+    try { localStorage.setItem('kanpan_cs_budget_wan', String(n)); } catch { /* ignore */ }
+  };
   const [dipMode, setDipMode] = useState('ma10'); // ma10=原缩量回踩MA10 | rsi2=强趋势RSI(2)低吸
   const [longSub, setLongSub] = useState('dip'); // dip=长线抄底 | temp=温度计 | plan=行业方案
   const [allQ, setAllQ] = useState('');
@@ -275,152 +284,212 @@ export default function EtfOpsPage({ onOpenStock }) {
         </>
       )}
 
-      {/* ② 独立长线组合：极简双块（50% 核心底仓 + 50% 卫星轮动），所有背景说明默认折叠 */}
-      {tab === 'core_sat' && (
-        <>
-          {/* 块 1：50% 核心底仓（怎么买 / 怎么减，一表看清） */}
-          <div className="panel" style={{ marginBottom: 10 }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', marginBottom: 6 }}>
-              <span className="lb lb-green">🛡 底仓 50%</span>
-              <b style={{ fontSize: 13.5 }}>{cs?.coreBase?.dailyBrief || '加载中…'}</b>
+      {/* ② 独立长线组合：简洁 + 可直接照着下单的具体方案 */}
+      {tab === 'core_sat' && (() => {
+        const totalYuan = budgetWan * 10000;
+        const baseYuan = totalYuan * 0.5;
+        const satYuan = totalYuan * 0.5;
+        const fmtY = (y) => y >= 10000 ? `${(y / 10000).toFixed(2)}万` : `${Math.round(y)}元`;
+        const lotsOf = (y, p) => (p > 0 && y > 0 ? Math.floor(y / p / 100) * 100 : 0);
+        // 计算因高溢价禁买而暂泊十年国债的资金（仅首次建仓模式）
+        let parkedYuan = 0;
+        for (const r of coreBaseRows) {
+          if (r.premWarn) {
+            const wb = baseMode === 'timing' ? (r.timingWeight ?? 25) : baseMode === 'perm' ? r.permWeight : r.rpWeight;
+            parkedYuan += baseYuan * (wb / 100);
+          }
+        }
+        return (
+          <>
+            {/* 顶部一行控制条：预算 + 建仓/持仓切换 + 底仓模式 */}
+            <div className="panel" style={{ marginBottom: 10, padding: '8px 12px', display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+              <span style={{ fontSize: 12 }}>
+                计划总资金
+                <input
+                  type="number"
+                  step="1"
+                  min="1"
+                  value={budgetWan}
+                  onChange={(e) => saveBudget(e.target.value)}
+                  style={{ width: 58, margin: '0 4px', padding: '2px 6px', borderRadius: 4, border: '1px solid var(--border)', background: 'var(--bg)', color: 'var(--text)', textAlign: 'right', fontWeight: 700 }}
+                />
+                <b>万</b>（底仓 {fmtY(baseYuan)} + 卫星 {fmtY(satYuan)}）
+              </span>
               <span className="flex-sp" />
+              <div style={{ display: 'flex', gap: 4 }}>
+                <button className={`mini ${acctStage === 'new' ? 'active-mini' : ''}`} onClick={() => setAcctStage('new')}>🆕 首次建仓方案</button>
+                <button className={`mini ${acctStage === 'hold' ? 'active-mini' : ''}`} onClick={() => setAcctStage('hold')}>💼 已有持仓调仓</button>
+              </div>
               <div style={{ display: 'flex', gap: 4 }}>
                 <button className={`mini ${baseMode === 'timing' ? 'active-mini' : ''}`} onClick={() => setBaseMode('timing')}>乖离择时</button>
                 <button className={`mini ${baseMode === 'perm' ? 'active-mini' : ''}`} onClick={() => setBaseMode('perm')}>等权25%</button>
                 <button className={`mini ${baseMode === 'rp' ? 'active-mini' : ''}`} onClick={() => setBaseMode('rp')}>风险平价</button>
               </div>
             </div>
-            <div className="usd-table-wrap">
-              <table className="tbl compact">
-                <thead>
-                  <tr>
-                    <th>ETF</th>
-                    <th>目标占比 (总仓)</th>
-                    <th>现价 / 涨跌</th>
-                    <th>距250日年线</th>
-                    <th>今日操作</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {coreBaseRows.map((r) => {
-                    const wBase = baseMode === 'timing' ? (r.timingWeight ?? 25) : baseMode === 'perm' ? r.permWeight : r.rpWeight;
-                    const wTotal = +(wBase * 0.5).toFixed(1);
-                    const da = r.dailyAction || {};
-                    const toneCls = da.tone === 'buy' ? 'lb-green'
-                      : da.tone === 'danger' ? 'lb-high'
-                        : da.tone === 'trim' || da.tone === 'warn' ? 'lb-warn' : '';
-                    return (
-                      <tr key={r.code} className={da.tone === 'buy' ? 'row-up' : ''}>
-                        <td className="name">
-                          <span className="name-link" onClick={() => onOpenStock?.(r.code, r.name)}><b>{r.name}</b></span>
-                          <small> {r.code}</small>
-                          {r.premWarn && <em className="yd-badge yd-severe" style={{ marginLeft: 4, fontSize: 10 }}>溢{r.qdiiPrem}%</em>}
-                        </td>
-                        <td>
-                          <b>{wBase}%</b> <span className="muted" style={{ fontSize: 11 }}>({wTotal}%)</span>
-                        </td>
-                        <td>
-                          <b>{r.price}</b>{' '}
-                          <span className={(r.pct ?? 0) >= 0 ? 'up' : 'down'} style={{ fontSize: 11 }}>
-                            {r.pct != null ? `${r.pct >= 0 ? '+' : ''}${r.pct}%` : '—'}
-                          </span>
-                        </td>
-                        <td>
-                          <b className={r.ma250Dev != null ? (r.ma250Dev <= -10 ? 'up' : r.ma250Dev >= 20 ? 'down' : '') : 'muted'}>
-                            {r.ma250Dev != null ? `${r.ma250Dev >= 0 ? '+' : ''}${r.ma250Dev}%` : '—'}
-                          </b>
-                        </td>
-                        <td style={{ whiteSpace: 'normal', lineHeight: 1.4 }}>
-                          {da.badge && <span className={`lb ${toneCls}`} style={{ marginRight: 6, fontSize: 10.5 }}>{da.badge}</span>}
-                          <span style={{ fontSize: 12 }} className={da.tone === 'danger' ? 'down' : ''}>{da.action}</span>
-                        </td>
-                      </tr>
-                    );
-                  })}
-                  {coreBaseRows.length === 0 && <tr><td colSpan={5} className="empty">加载底仓数据中…</td></tr>}
-                </tbody>
-              </table>
-            </div>
-          </div>
 
-          {/* 块 2：50% 卫星波段（当前拿哪只，一表看清） */}
-          <div className="panel" style={{ marginBottom: 10 }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', marginBottom: 6 }}>
-              <span className="lb lb-high">⚔️ 卫星 50%</span>
-              <span className={`lb ${satBadge.cls}`}>{satBadge.txt}</span>
-              <b style={{ fontSize: 13.5 }}>{satAct?.label || '加载中…'}</b>
-              <span className="flex-sp" />
-              {satTarget && (
-                <span className="muted" style={{ fontSize: 11.5 }}>
-                  低吸 <b className="up">{satTarget.pbBuy ?? '—'}</b> · 破MA20 <b>{satTarget.ma20 ?? '—'}</b> 止损
-                </span>
+            {/* 块 1：50% 核心底仓 · 今日具体下单执行单 */}
+            <div className="panel" style={{ marginBottom: 10 }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', marginBottom: 8 }}>
+                <span className="lb lb-green">🛡 底仓 50% ({fmtY(baseYuan)})</span>
+                <b style={{ fontSize: 13 }}>{cs?.coreBase?.dailyBrief || '加载中…'}</b>
+              </div>
+              <div className="usd-table-wrap">
+                <table className="tbl compact">
+                  <thead>
+                    <tr>
+                      <th>ETF</th>
+                      <th>目标金额 / 占比</th>
+                      <th>现价 / 距年线</th>
+                      <th>挂单参考价</th>
+                      <th>{acctStage === 'new' ? '今日具体建仓方案（按上面本金算）' : '今日具体持仓操作方案'}</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {coreBaseRows.map((r) => {
+                      const wBase = baseMode === 'timing' ? (r.timingWeight ?? 25) : baseMode === 'perm' ? r.permWeight : r.rpWeight;
+                      const amt = baseYuan * (wBase / 100);
+                      const effAmt = acctStage === 'new' && r.safeHaven ? amt + parkedYuan : (r.premWarn && acctStage === 'new' ? 0 : amt);
+                      const da = r.dailyAction || {};
+                      const ep = r.execPlan || {};
+                      const todayAmt = acctStage === 'new' && ep.todayRatio > 0 ? effAmt * ep.todayRatio : 0;
+                      const todayLots = lotsOf(todayAmt, ep.buy1 || r.price);
+                      const toneCls = da.tone === 'buy' ? 'lb-green'
+                        : da.tone === 'danger' ? 'lb-high'
+                          : da.tone === 'trim' || da.tone === 'warn' ? 'lb-warn' : '';
+                      return (
+                        <tr key={r.code} className={da.tone === 'buy' ? 'row-up' : ''}>
+                          <td className="name">
+                            <span className="name-link" onClick={() => onOpenStock?.(r.code, r.name)}><b>{r.name}</b></span>
+                            <small> {r.code}</small>
+                            {r.premWarn && <em className="yd-badge yd-severe" style={{ marginLeft: 4, fontSize: 10 }}>溢{r.qdiiPrem}%</em>}
+                          </td>
+                          <td>
+                            <b>{fmtY(amt)}</b>
+                            <div className="muted" style={{ fontSize: 10.5 }}>
+                              底仓 {wBase}% · 总仓 {(wBase * 0.5).toFixed(1)}%
+                              {acctStage === 'new' && r.safeHaven && parkedYuan > 0 && <span className="up"> (+暂泊{fmtY(parkedYuan)})</span>}
+                            </div>
+                          </td>
+                          <td>
+                            <b>{r.price}</b>{' '}
+                            <span className={(r.pct ?? 0) >= 0 ? 'up' : 'down'} style={{ fontSize: 11 }}>
+                              {r.pct != null ? `${r.pct >= 0 ? '+' : ''}${r.pct}%` : '—'}
+                            </span>
+                            <div style={{ fontSize: 10.5 }} className={r.ma250Dev != null ? (r.ma250Dev <= -10 ? 'up' : r.ma250Dev >= 20 ? 'down' : 'muted') : 'muted'}>
+                              年线 {r.ma250Dev != null ? `${r.ma250Dev >= 0 ? '+' : ''}${r.ma250Dev}%` : '—'}
+                            </div>
+                          </td>
+                          <td style={{ fontSize: 11, lineHeight: 1.45 }}>
+                            <div>低吸 <b className="up">{ep.buy1 ?? r.pbBuy ?? '—'}</b> · 不追 <b className="down">{ep.noChase ?? r.chaseMax ?? '—'}</b></div>
+                            {!r.safeHaven && (
+                              <div className="muted">补仓 {ep.buy2 ?? '—'}{ep.trimPx ? ` · 止盈 ${ep.trimPx}` : ''}</div>
+                            )}
+                          </td>
+                          <td style={{ whiteSpace: 'normal', lineHeight: 1.45, maxWidth: 380 }}>
+                            <div>
+                              {da.badge && <span className={`lb ${toneCls}`} style={{ marginRight: 6, fontSize: 10.5 }}>{da.badge}</span>}
+                              {acctStage === 'new' && todayAmt > 0 && (
+                                <b className="up" style={{ fontSize: 11.5 }}>
+                                  今日首笔约 {fmtY(todayAmt)}{todayLots > 0 ? `（约 ${todayLots} 份）` : ''}
+                                </b>
+                              )}
+                            </div>
+                            <div style={{ fontSize: 11.5, marginTop: 2 }} className={da.tone === 'danger' ? 'down' : ''}>
+                              {acctStage === 'new' ? (ep.newPlan || da.action) : (ep.holdPlan || da.action)}
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                    {coreBaseRows.length === 0 && <tr><td colSpan={5} className="empty">加载底仓数据中…</td></tr>}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            {/* 块 2：50% 卫星波段 · 今日具体执行 + 核心 4 池排位 */}
+            <div className="panel" style={{ marginBottom: 10 }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', marginBottom: 6 }}>
+                <span className="lb lb-high">⚔️ 卫星 50% ({fmtY(satYuan)})</span>
+                <span className={`lb ${satBadge.cls}`}>{satBadge.txt}</span>
+                <b style={{ fontSize: 13 }}>{satAct?.label || '加载中…'}</b>
+                {satTarget && (
+                  <span className="muted" style={{ fontSize: 11.5 }}>
+                    · 目标 {fmtY(satYuan)}（约 {lotsOf(satYuan, satTarget.pbBuy || satTarget.price)} 份）
+                  </span>
+                )}
+              </div>
+              {satTarget?.execPlan && (
+                <div style={{ fontSize: 12, padding: '6px 10px', marginBottom: 8, borderRadius: 6, background: 'rgba(128,128,128,.08)', lineHeight: 1.5 }}>
+                  <b>今日执行：</b>
+                  {acctStage === 'new' ? satTarget.execPlan.newPlan : satTarget.execPlan.holdPlan}
+                </div>
               )}
+              <div className="usd-table-wrap">
+                <table className="tbl compact">
+                  <thead>
+                    <tr>
+                      <th>核心4池 + 兜底</th>
+                      <th>现价 / 涨跌</th>
+                      <th>25日动量分</th>
+                      <th>距MA20</th>
+                      <th>盘中低吸 / 止损线</th>
+                      <th>状态</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {satRows.map((r) => {
+                      const isHeld = satTarget?.code === r.code;
+                      return (
+                        <tr key={r.code} className={isHeld ? 'row-up' : ''}>
+                          <td className="name">
+                            <span className="name-link" onClick={() => onOpenStock?.(r.code, r.name)}><b>{r.name}</b></span>
+                            <small> {r.code}</small>
+                            {isHeld && <span className="lb lb-high" style={{ marginLeft: 4, fontSize: 10 }}>当前持有</span>}
+                            {r.premWarn && <em className="yd-badge yd-severe" style={{ marginLeft: 4, fontSize: 10 }}>溢{r.qdiiPrem}%</em>}
+                          </td>
+                          <td>
+                            <b>{r.price}</b>{' '}
+                            <span className={(r.pct ?? 0) >= 0 ? 'up' : 'down'} style={{ fontSize: 11 }}>
+                              {r.pct != null ? `${r.pct >= 0 ? '+' : ''}${r.pct}%` : '—'}
+                            </span>
+                          </td>
+                          <td className={r.momScore > 0 ? 'up bold' : 'down'}>
+                            {r.momScore > -900 ? r.momScore : '—'}
+                          </td>
+                          <td className={r.aboveMa20 ? 'up' : 'down'} style={{ fontSize: 11.5 }}>
+                            {r.ma20Dist >= 0 ? '+' : ''}{r.ma20Dist}%
+                          </td>
+                          <td style={{ fontSize: 11.5 }}>
+                            低吸 <b className="up">{r.pbBuy ?? '—'}</b> · 破 <span className="muted">{r.ma20 ?? '—'}</span> 走
+                          </td>
+                          <td>
+                            {r.safeHaven
+                              ? <span className="lb lb-warn">避险兜底</span>
+                              : r.qualified
+                                ? <span className="lb lb-green">✓ 达标</span>
+                                : <span className="muted" style={{ fontSize: 11 }}>✗ {r.blockReason}</span>}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                    {satRows.length === 0 && <tr><td colSpan={6} className="empty">加载核心 4 池数据中…</td></tr>}
+                  </tbody>
+                </table>
+              </div>
             </div>
-            <div className="usd-table-wrap">
-              <table className="tbl compact">
-                <thead>
-                  <tr>
-                    <th>核心4池 + 兜底</th>
-                    <th>现价 / 涨跌</th>
-                    <th>25日动量分</th>
-                    <th>距MA20</th>
-                    <th>盘中低吸</th>
-                    <th>状态</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {satRows.map((r) => {
-                    const isHeld = satTarget?.code === r.code;
-                    return (
-                      <tr key={r.code} className={isHeld ? 'row-up' : ''}>
-                        <td className="name">
-                          <span className="name-link" onClick={() => onOpenStock?.(r.code, r.name)}><b>{r.name}</b></span>
-                          <small> {r.code}</small>
-                          {isHeld && <span className="lb lb-high" style={{ marginLeft: 4, fontSize: 10 }}>持有</span>}
-                          {r.premWarn && <em className="yd-badge yd-severe" style={{ marginLeft: 4, fontSize: 10 }}>溢{r.qdiiPrem}%</em>}
-                        </td>
-                        <td>
-                          <b>{r.price}</b>{' '}
-                          <span className={(r.pct ?? 0) >= 0 ? 'up' : 'down'} style={{ fontSize: 11 }}>
-                            {r.pct != null ? `${r.pct >= 0 ? '+' : ''}${r.pct}%` : '—'}
-                          </span>
-                        </td>
-                        <td className={r.momScore > 0 ? 'up bold' : 'down'}>
-                          {r.momScore > -900 ? r.momScore : '—'}
-                        </td>
-                        <td className={r.aboveMa20 ? 'up' : 'down'} style={{ fontSize: 11.5 }}>
-                          {r.ma20Dist >= 0 ? '+' : ''}{r.ma20Dist}%
-                        </td>
-                        <td style={{ fontSize: 11.5 }}>
-                          <SigBadge s={r.signal} /> {r.pbBuy ?? '—'}
-                        </td>
-                        <td>
-                          {r.safeHaven
-                            ? <span className="lb lb-warn">避险兜底</span>
-                            : r.qualified
-                              ? <span className="lb lb-green">✓ 达标</span>
-                              : <span className="muted" style={{ fontSize: 11 }}>✗ {r.blockReason}</span>}
-                        </td>
-                      </tr>
-                    );
-                  })}
-                  {satRows.length === 0 && <tr><td colSpan={6} className="empty">加载核心 4 池数据中…</td></tr>}
-                </tbody>
-              </table>
-            </div>
-          </div>
 
-          {/* 规则与 11.3 年回测依据（默认折叠，保持主屏干净） */}
-          <details className="panel v2-fold">
-            <summary>📖 调仓规则与 11.3 年实测依据</summary>
-            <div className="muted" style={{ fontSize: 12, lineHeight: 1.65, marginTop: 8 }}>
-              <div>• <b>底仓 50%（年线乖离择时）</b>：跌破 250 日年线 ≤-10% 多买（40%）、高于 +20% 止盈减仓（10%，永不清零）、十年国债保留 ≥15% 做蓄水池；月末合计偏离 ≥8% 才动。11.3 年实测年化 <b>12.1%</b> / 夏普 <b>1.01</b> / 1 年胜率 <b>96%</b>。</div>
-              <div>• <b>卫星 50%（核心 4 池周频轮动）</b>：纳指/黄金/创业板/沪深300 取 25 日斜率×R² 最强者，每周五 14:45 评估且新第一领先 ≥25% 才换；全破 MA20 立刻切十年国债。11.3 年实测年化 <b>17.6%</b> / 2018 仅 -2% / 2022 +15.6%。</div>
-              <div>• <b>通用风控</b>：QDII 场内溢价 &gt;3% 一律禁买；买入/定投优先等盘中分时均价线低吸价。</div>
-            </div>
-          </details>
-        </>
-      )}
+            <details className="panel v2-fold">
+              <summary>📖 调仓规则与 11.3 年实测依据</summary>
+              <div className="muted" style={{ fontSize: 12, lineHeight: 1.65, marginTop: 8 }}>
+                <div>• <b>底仓 50%（年线乖离择时）</b>：跌破 250 日年线 ≤-10% 多买（40%）、高于 +20% 止盈减仓（10%，永不清零）、十年国债保留 ≥15% 做蓄水池；月末合计偏离 ≥8% 才动。11.3 年实测年化 <b>12.1%</b> / 夏普 <b>1.01</b> / 1 年胜率 <b>96%</b>。</div>
+                <div>• <b>卫星 50%（核心 4 池周频轮动）</b>：纳指/黄金/创业板/沪深300 取 25 日斜率×R² 最强者，每周五 14:45 评估且新第一领先 ≥25% 才换；全破 MA20 立刻切十年国债。11.3 年实测年化 <b>17.6%</b> / 2018 仅 -2% / 2022 +15.6%。</div>
+                <div>• <b>通用风控</b>：QDII 场内溢价 &gt;3% 一律禁买（对应资金暂泊十年国债）；买入/定投优先等盘中分时均价线低吸价。</div>
+              </div>
+            </details>
+          </>
+        );
+      })()}
 
       {/* ③ 原低吸与长线估值（保留原缩量回踩 MA10 + 可一键切看强趋势 RSI(2) 低吸 + 原长线三子视图） */}
       {tab === 'dip_long' && (
