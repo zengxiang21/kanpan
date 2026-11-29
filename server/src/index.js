@@ -206,7 +206,7 @@ app.get('/api/firstban', (req, res) => {
   res.json(buildFirstBanPicks(state));
 });
 app.get('/api/covpick', async (req, res) => {
-  try { res.json(await buildCovPicks(state)); } catch (e) { res.status(502).json({ error: e.message }); }
+  try { res.json(await swrMem('covpick', 'live', () => buildCovPicks(state))); } catch (e) { res.status(502).json({ error: e.message }); }
 });
 
 // LOF 套利监控（2026-11-13 集成用户 zengxiang21/lof-monitor 策略 + 六关胜率改进）
@@ -216,7 +216,7 @@ app.get('/api/lofmon', async (req, res) => {
 
 // 纳指/标普 QDII 信号（2026-11-15 集成用户 nasdaq-signal 项目，溢价实时化）
 app.get('/api/nasdaq', async (req, res) => {
-  try { res.json(await buildNasdaqSignal()); } catch (e) { res.status(502).json({ error: e.message }); }
+  try { res.json(await swrMem('nasdaq', 'live', () => buildNasdaqSignal())); } catch (e) { res.status(502).json({ error: e.message }); }
 });
 
 // 外盘暗盘与 7×24 夜盘实时雷达（2026-11-22 新增：纳指/英伟达/AI算力/存储 7×24 暗盘实时涨跌 + 跌幅收复率）
@@ -254,9 +254,12 @@ app.get('/api/stockgene', (req, res) => {
 // 主力/大单资金流（2026-11-15 功能补充 P0-1，东财 fflow 数据源实测通）
 app.get('/api/fflow/rank', async (req, res) => {
   try {
-    const data = await getFflowRank();
+    const data = await swrMem('fflowrank', 'slow', async () => {
+      const d = await getFflowRank();
+      d.marketMargin = await getMarginTotal().catch(() => null);
+      return d;
+    });
     // 全市场两融余额趋势（2026-11-20）：资金流页情绪卡（T-1 发布，失败不影响榜单）
-    data.marketMargin = await getMarginTotal().catch(() => null);
     res.json(data);
   } catch (e) { res.status(502).json({ error: e.message }); }
 });
@@ -313,9 +316,13 @@ app.get('/api/holdings', async (req, res) => {
 // 开盘啦涨停池：涨停原因/题材/封单/主力净额（2026-11-15 P1，longhuvip 官方接口）
 app.get('/api/kpl', async (req, res) => {
   try {
-    const k = await getKplMap(req.query.force === '1');
+    const kForce = req.query.force === '1';
+    const k = await swrMem('kpl', 'slow', () => getKplMap(kForce), { force: kForce });
     let plates = null;
-    if (req.query.plates === '1') plates = await getKplPlates(String(req.query.day || '')).catch(() => null);
+    if (req.query.plates === '1') {
+      const pDay = String(req.query.day || '');
+      plates = await swrMem(`kplplates:${pDay}`, 'slow', () => getKplPlates(pDay), { force: kForce }).catch(() => null);
+    }
     res.json({ map: k.map, count: Object.keys(k.map).length, day: k.day, plates });
   } catch (e) { res.status(502).json({ error: e.message }); }
 });
@@ -323,7 +330,7 @@ app.get('/api/kpl', async (req, res) => {
 // 股吧人气排名 Top100（2026-11-15 P1；2026-11-26 补全股票名称/涨跌幅/现价，不再只返回代码）
 app.get('/api/poprank', async (req, res) => {
   try {
-    const raw = await getPopRank();
+    const raw = await swrMem('poprank', 'live', () => getPopRank());
     const infoMap = new Map();
     for (const r of state.marketSweep?.rows || []) {
       if (r?.code) infoMap.set(String(r.code), { name: r.name, pct: r.pct, price: r.price });
@@ -384,11 +391,14 @@ app.get('/api/indexkline', async (req, res) => {
 // 2026-11-19：响应挂 backtest（触板/封板/当日/次日收益，10min 缓存）；当日档缺失时兜底补存（错过 9:26 门控也补）
 app.get('/api/yijiner', async (req, res) => {
   try {
-    const build = await buildYiJinEr(String(req.query.day || '') || undefined);
+    const dayQ = String(req.query.day || '');
+    res.json(await swrMem(`yijiner:${dayQ}`, dayQ ? 'slow' : 'live', async () => {
+    const build = await buildYiJinEr(dayQ || undefined);
     if (build.isGenuineAuction && !build.fallbackFromMissingToday && build.candidates?.length && build.day === new Date().toLocaleDateString('sv-SE', { timeZone: 'Asia/Shanghai' }).replace(/-/g, '')) {
       saveYijinerArchive().catch(() => {});
     }
-    res.json({ ...build, backtest: await yijinerBacktest().catch(() => null) });
+    return { ...build, backtest: await yijinerBacktest().catch(() => null) };
+    }));
   } catch (e) { res.status(502).json({ error: e.message }); }
 });
 
@@ -1082,7 +1092,8 @@ app.get('/api/sealup', (req, res) => {
 // ETF盘中分钟观测：篮子分时成交 vs 前5日同时刻、放量倍数、异动分钟、疑似托底
 app.get('/api/etfminute', async (req, res) => {
   try {
-    res.json(await buildEtfMinute({ force: req.query.force === '1' }));
+    const force = req.query.force === '1';
+    res.json(await swrMem('etfminute', 'live', () => buildEtfMinute({ force }), { force }));
   } catch (e) {
     res.status(502).json({ error: e.message });
   }
@@ -1154,7 +1165,7 @@ app.get('/api/auction/dates', (req, res) => res.json(listAuctionDates()));
 // 隔夜外围
 app.get('/api/global', async (req, res) => {
   try {
-    res.json(await getGlobal());
+    res.json(await swrMem('global', 'live', () => getGlobal()));
   } catch (e) {
     res.status(502).json({ error: e.message });
   }
@@ -1163,7 +1174,7 @@ app.get('/api/global', async (req, res) => {
 // 7×24 快讯
 app.get('/api/news', async (req, res) => {
   try {
-    res.json(await getNews(30));
+    res.json(await swrMem('news', 'live', () => getNews(30)));
   } catch (e) {
     res.status(502).json({ error: e.message });
   }
@@ -1248,6 +1259,41 @@ async function swrDisk(key, ttlMs, fn, { force = false } = {}) {
   return run();
 }
 
+// 页面级内存 SWR（2026-11-29 治理「每个页面都卡」二期）：
+// 实测这些接口每次进入都现拉外网 3~9s（二次进入也一样）。
+// 盘中（含竞价）：TTL 内直接回；超 TTL 但未超最大陈旧上限 → 先回旧档、后台刷新；超上限 → 等新数据。
+// 收盘态（盘后/午休/周末/盘前）：旧档若也是收盘态取得的（数据已不再变化）→ 先回旧档、后台刷新。
+// 刷新失败时有旧档则回旧档；同 key 并发合并为一次上游请求。
+const PAGE_SWR = new Map();
+const PAGE_SWR_INFLIGHT = new Map();
+const PAGE_SWR_TIERS = {
+  live: { liveTtl: 15_000, liveMaxStale: 60_000, closedTtl: 3 * 60_000 },
+  slow: { liveTtl: 2 * 60_000, liveMaxStale: 10 * 60_000, closedTtl: 15 * 60_000 },
+};
+function swrMem(key, tier, fn, { force = false } = {}) {
+  const cfg = PAGE_SWR_TIERS[tier] || PAGE_SWR_TIERS.live;
+  const live = marketPhase() !== 'closed';
+  const cur = PAGE_SWR.get(key);
+  const run = () => {
+    if (PAGE_SWR_INFLIGHT.has(key)) return PAGE_SWR_INFLIGHT.get(key);
+    const p = Promise.resolve().then(fn).then((data) => {
+      if (data) PAGE_SWR.set(key, { at: Date.now(), phase: marketPhase(), data });
+      return data;
+    }).finally(() => { PAGE_SWR_INFLIGHT.delete(key); });
+    PAGE_SWR_INFLIGHT.set(key, p);
+    return p;
+  };
+  if (force || !cur) return run();
+  const age = Date.now() - cur.at;
+  if (age < (live ? cfg.liveTtl : cfg.closedTtl)) return Promise.resolve(cur.data);
+  const canServeStale = live ? age < cfg.liveMaxStale : (cur.phase === 'closed' && age < 18 * 3600_000);
+  if (canServeStale) {
+    run().catch(() => {});
+    return Promise.resolve(cur.data);
+  }
+  return run().catch((e) => { if (cur.data) return cur.data; throw e; });
+}
+
 app.get('/api/margin', async (req, res) => {
   try {
     res.json(await swrDisk('margin', 30 * 60_000, () => buildMarginSummary(), { force: req.query.force === '1' }));
@@ -1279,10 +1325,10 @@ app.get('/api/treasury', async (req, res) => {
 // 杠杆流动性每日档案（两融/爆仓评分/美债 按日演变）+ 数据新鲜度
 app.get('/api/liquidity/archive', async (req, res) => {
   try {
-    const [margin, treasury] = await Promise.all([
+    const [margin, treasury] = await swrMem('liqarchive', 'slow', () => Promise.all([
       buildMarginSummary().catch(() => null),
       buildTreasury(120).catch(() => null),
-    ]);
+    ]));
     res.json(getLiquidityArchive({ margin, treasury }));
   } catch (e) {
     res.status(502).json({ error: e.message });
@@ -1433,8 +1479,11 @@ app.get('/api/plan', async (req, res) => {
 // 板块轮动（新浪行业板块实时涨跌 + 领涨股）+ 生命周期存档
 app.get('/api/sectors', async (req, res) => {
   try {
-    const sectors = await getSectorBoard();
-    if (state.tradingDay) archiveSectors(state.tradingDay, sectors);
+    const sectors = await swrMem('sectors', 'live', async () => {
+      const s = await getSectorBoard();
+      if (state.tradingDay) archiveSectors(state.tradingDay, s);
+      return s;
+    });
     res.json(sectors);
   } catch (e) {
     res.status(502).json({ error: e.message });
@@ -1537,7 +1586,7 @@ app.get('/api/natflow', async (req, res) => {
 app.get('/api/natetfboard', async (req, res) => {
   try {
     const days = Math.min(900, Math.max(30, Number(req.query.days) || 800));
-    const flow = await buildEtfFlowDaily(days).catch(() => ({ daily: [], cached: false }));
+    const flow = await swrMem(`natetfboard:${days}`, 'slow', () => buildEtfFlowDaily(days)).catch(() => ({ daily: [], cached: false }));
     res.json({ ...flow, flowSource: flow.cached ? '缓存' : '实时' });
   } catch (e) { res.status(502).json({ error: e.message }); }
 });
@@ -1772,7 +1821,7 @@ app.get('/api/usmap/stats', (req, res) => {
 // 舆论热度（快讯 × 题材词典词频）
 app.get('/api/sentiment', async (req, res) => {
   try {
-    res.json(await getSentiment(state.sectors)); // 传板块：题材热度与板块涨幅联动
+    res.json(await swrMem('sentiment', 'live', () => getSentiment(state.sectors))); // 传板块：题材热度与板块涨幅联动
   } catch (e) {
     res.status(502).json({ error: e.message });
   }
