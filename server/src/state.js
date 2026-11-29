@@ -7,12 +7,13 @@ import { ensureHistoryStarted, ensureBondHistoryStarted, historyState } from './
 import { loadIndustryMap, ensureIndustryMapStarted, industryState } from './industries.js';
 import { updateAuctionCloses, saveAuctionSnapshot, getAuctionByDate } from './auctionstore.js';
 import { auctionScan } from './scan.js';
-import { buildAuctionVerdict } from './auctionverdict.js';
+import { buildAuctionVerdict, auctionEnergy } from './auctionverdict.js';
 import { buildAuctionStrategies } from './auctionstrategy.js';
+import { freezeBattleCard } from './battlecard.js';
 // reviewOnce 15:05 自动定稿存档依赖此函数；此前漏了这行 import，reviewOnce 每轮都在
 // 第一步抛 ReferenceError 被静默吞掉 → 复盘自动存档从未生效（2026-11-05 规划复验时抓出）
 import { saveReviewIfNeeded } from './review.js';
-import { cycleStage, emotionScore, armsLabel } from './emotion.js';
+import { cycleStage, emotionScore, armsLabel, armsTag } from './emotion.js';
 import { runAlertEngine } from './alerts.js';
 import { runDiscipline } from './discipline.js';
 import { detectAnomaly } from './anomaly.js';
@@ -24,15 +25,22 @@ import { runBigOrderScan } from './bigorder.js';
 import { sendPush } from './push.js';
 import { runBigAmountCheck, saveMinuteSnapshot } from './etfflow.js';
 import { refreshSharesCache, buildNatFlow } from './natflow.js';
-import { yidongOf, buildYidong } from './yidong.js';
+import { yidongOf, buildYidong, refreshBenchmarks } from './yidong.js';
 import { getCovMap } from './covmap.js';
 import { covAllRank } from './covbond.js';
 import { buildEtfops, auctionPick3, buildTomorrowWatch, buildWatchAuctionAlert } from './etfops.js';
 import { covPushCheck, covZhaCheck } from './covpick.js';
 import { lofmonTick } from './lofmon.js';
+import { holdingsCheck, zhaWatchCheck } from './holdingsmon.js';
+import { buildWeeklyReview } from './weekly.js';
+import { nasdaqLimitsWatch } from './nasdaq.js';
+import { moatDailyCheck } from './moat.js';
+import { eventsAlertCheck } from './eventalert.js';
+import { yijinerAuctionWatch, saveYijinerArchive } from './yijiner.js';
 import { buildTailpick } from './tailpick.js';
 import { recordAuctionSample } from './auctionsample.js';
 import { refreshRiskGate } from './riskgate.js';
+import { dynamicSealThreshold } from './stockgene.js';
 
 function auctionSavedToday(day) {
   return !!getAuctionByDate(day);
@@ -41,6 +49,24 @@ function auctionSavedToday(day) {
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DATA_DIR = path.join(__dirname, '..', 'data');
 const DAILY_FILE = path.join(DATA_DIR, 'daily.json');
+const SWEEP_CACHE_FILE = path.join(DATA_DIR, 'market-sweep-cache.json');
+
+function loadSweepCache() {
+  try {
+    if (!fs.existsSync(SWEEP_CACHE_FILE)) return null;
+    const j = JSON.parse(fs.readFileSync(SWEEP_CACHE_FILE, 'utf8'));
+    if (j && Array.isArray(j.rows) && j.rows.length >= 1000) return j;
+  } catch { /* ignore */ }
+  return null;
+}
+
+function saveSweepCache(snap) {
+  try {
+    if (!snap || !Array.isArray(snap.rows) || snap.rows.length < 1000) return;
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+    fs.writeFileSync(SWEEP_CACHE_FILE, JSON.stringify(snap));
+  } catch { /* ignore */ }
+}
 
 export const state = {
   stats: { tickRuns: 0, lastTickErr: null, lastTickAt: null, bootAt: Date.now() },
@@ -184,14 +210,16 @@ export async function refreshPools() {
     return D === M ? M + '连板' : D + '天' + M + '板';
   };
   for (const x of state.pools.zt) { try { x.daysBoards = boardsOf(x.code) || '—'; } catch (e) { x.daysBoards = 'ERR:' + e.message; } }
-  // 异动空间实算（2026-11-08 参考同花顺「异动提醒」，核心逻辑抽到 yidong.js 共享）：
+  // 异动空间实算（严格扣对应基准指数，合并近10自然日过线与官方严重异常波动公告）：
   // 每票 dev10/dev30 + trigGain（距触发涨幅%）+ trigPrice（触发价）+ trigRule（10日100%/30日200% 哪条先到）。
   // 全市场扫 + 触发持久化 + 监管期推导 → state.yidong（/api/yidong + 跨模块标注 map）。
-  const liveNow = marketPhase() === 'open' || marketPhase() === 'auction_end'; // 休市时 x.pct 是上一交易日涨幅，传进去会重复计段
-  for (const x of [...state.pools.zt, ...state.pools.zb]) { try { Object.assign(x, yidongOf(x.code, liveNow ? x.pct : null, x.price) || {}); } catch { x.dev10 = null; } }
-  for (const x of state.pools.prevZt) { try { Object.assign(x, yidongOf(x.code) || {}); } catch { x.dev10 = null; } }
+  await refreshBenchmarks().catch(() => {});
+  const curPhase = marketPhase();
+  const liveNow = curPhase === 'open' || curPhase === 'auction_end';
+  const ydOpts = { liveNow, useQuote: curPhase !== 'pre' };
+  for (const x of [...state.pools.zt, ...state.pools.zb]) { try { Object.assign(x, yidongOf(x.code, ydOpts.useQuote ? x.pct : null, x.price, ydOpts) || {}); } catch { x.dev10 = null; } }
+  for (const x of state.pools.prevZt) { try { Object.assign(x, yidongOf(x.code, null, null, { liveNow: false, useQuote: false }) || {}); } catch { x.dev10 = null; } }
   try {
-    const liveNow = marketPhase() === 'open' || marketPhase() === 'auction_end'; // 休市时 x.pct 是上一交易日涨幅，传进去会重复计段
     // 可转债：covmap 拿清单 → 触发转债日线下载（一次性）→ covAllRank 拿实时行情喂异动扫描
     let bondRows = [];
     try {
@@ -205,9 +233,26 @@ export async function refreshPools() {
         console.log('[bond] 行情行数', bondRows.length);
       }
     } catch (e) { console.log('[bond] 链路失败', e.message); }
-    state.yidong = buildYidong(state.marketSweep?.rows || [], liveNow, bondRows);
+    state.yidong = buildYidong(state.marketSweep?.rows || [], liveNow, bondRows, curPhase);
     state.bondRows = bondRows;
   } catch (e) { console.log('[yidong] build fail:', e.message); }
+  // 开盘啦涨停原因/题材 + 股吧人气排名 富集（2026-11-15 P1，异步可选不阻塞池构建）
+  (async () => {
+    try {
+      const { getKplMap } = await import('./kpl.js');
+      const k = await getKplMap();
+      for (const x of state.pools.zt || []) {
+        const m = k.map[x.code];
+        if (m) { x.kplReason = m.reason; x.kplTags = m.tags; x.kplSealAmt = m.sealAmt; x.kplMainNet = m.mainNet; x.kplBoardText = m.boardText; }
+      }
+      const { getPopRank } = await import('./poprank.js');
+      const p = await getPopRank();
+      for (const x of [...(state.pools.zt || []), ...(state.pools.zb || [])]) {
+        const pr = p.map[x.code];
+        if (pr) { x.popRank = pr.rk; x.popRc = pr.rc; }
+      }
+    } catch { /* 可选富集失败不影响主池 */ }
+  })();
   return state.pools;
 }
 
@@ -220,10 +265,11 @@ function emotionLabel(zt, zhaRate, maxLianban) {
   return '冰点';
 }
 
-// ---------- 开仓环境评分卡（0-100，初始启发式权重，后续做成可调） ----------
-function envScore({ advancers, decliners, ztCount, dtCount, zhaRate, maxLianban, amountDeltaPct, premiumAvg }) {
+// ---------- 开仓环境评分卡（0-100，分时段同口径：消除 9:25 竞价期与盘中半天量比昨日全天量的系统性失真） ----------
+function envScore({ advancers, decliners, ztCount, dtCount, zhaRate, maxLianban, amountDeltaPct, amountNote, premiumAvg, phase, sweepZtNear }) {
   const parts = [];
   const add = (name, weight, score, note) => parts.push({ name, weight, score, note });
+  const isAuctionWindow = phase === 'auction' || phase === 'auction_end';
 
   // 1. 大盘趋势 25
   let trend;
@@ -237,23 +283,38 @@ function envScore({ advancers, decliners, ztCount, dtCount, zhaRate, maxLianban,
     add('涨跌广度', 25, trend, `上涨占比 ${(breadth * 100).toFixed(0)}%`);
   } else add('涨跌广度', 25, 12, '无数据，取中性');
 
-  // 2. 量能 20
+  // 2. 量能 20（竞价窗用竞价量能比；盘中用全天预测成交额 vs 昨日全天额；收盘用全天额 vs 昨日全天额）
   let vol;
-  if (amountDeltaPct == null) { vol = 10; add('量能', 20, vol, '昨日基准待生成'); }
-  else if (amountDeltaPct >= 5) { vol = 20; add('量能', 20, vol, `放量 ${amountDeltaPct.toFixed(1)}%`); }
-  else if (amountDeltaPct >= 0) { vol = 14; add('量能', 20, vol, `温和 ${amountDeltaPct.toFixed(1)}%`); }
-  else if (amountDeltaPct >= -10) { vol = 8; add('量能', 20, vol, `缩量 ${amountDeltaPct.toFixed(1)}%`); }
-  else { vol = 3; add('量能', 20, vol, `大幅缩量 ${amountDeltaPct.toFixed(1)}%`); }
+  const vPrefix = amountNote ? `${amountNote} ` : '';
+  if (amountDeltaPct == null) { vol = 12; add('量能', 20, vol, vPrefix + '同刻基准生成中，取中性'); }
+  else if (amountDeltaPct >= 5) { vol = 20; add('量能', 20, vol, `${vPrefix}放量 +${amountDeltaPct.toFixed(1)}%`); }
+  else if (amountDeltaPct >= 0) { vol = 15; add('量能', 20, vol, `${vPrefix}温和 +${amountDeltaPct.toFixed(1)}%`); }
+  else if (amountDeltaPct >= -12) { vol = 10; add('量能', 20, vol, `${vPrefix}小幅缩量 ${amountDeltaPct.toFixed(1)}%`); }
+  else { vol = 4; add('量能', 20, vol, `${vPrefix}明显缩量 ${amountDeltaPct.toFixed(1)}%`); }
 
-  // 3. 赚钱效应 25（涨停数+炸板率）
+  // 3. 赚钱效应 25（竞价时段东财涨停池仅有一字板，结合全市场竞价涨停附近家数与昨板溢价综合评估）
   let eff;
-  if (ztCount >= 80 && zhaRate != null && zhaRate < 0.25) eff = 25;
-  else if (ztCount >= 50 && zhaRate != null && zhaRate < 0.3) eff = 18;
-  else if (ztCount >= 30) eff = 12;
-  else if (ztCount >= 12) eff = 6;
-  else eff = 2;
-  if (dtCount > ztCount && dtCount >= 10) eff = Math.min(eff, 5); // 跌停多于涨停，强制降档
-  add('赚钱效应', 25, eff, `涨停 ${ztCount} · 跌停 ${dtCount} · 炸板率 ${zhaRate != null ? (zhaRate * 100).toFixed(0) + '%' : '-'}`);
+  const effZt = isAuctionWindow ? Math.max(ztCount, Math.round((sweepZtNear || 0) * 1.5)) : ztCount;
+  if (effZt >= 80 && (zhaRate == null || zhaRate < 0.25)) eff = 25;
+  else if (effZt >= 50 && (zhaRate == null || zhaRate < 0.3)) eff = 18;
+  else if (effZt >= 30) eff = 13;
+  else if (effZt >= 12) eff = 8;
+  else eff = 3;
+  if (isAuctionWindow && premiumAvg != null) {
+    // 9:25 竞价期尚未充分封板，若昨日涨停溢价 >= +1.5% 且竞价无跌停潮，赚钱效应按竞价接力热度补偿
+    if (premiumAvg >= 2.5 && dtCount < 10) eff = Math.max(eff, 18);
+    else if (premiumAvg >= 1.2 && dtCount < 10) eff = Math.max(eff, 14);
+    else if (premiumAvg >= 0.3 && dtCount < 15) eff = Math.max(eff, 10);
+  }
+  if (dtCount > effZt && dtCount >= 10) eff = Math.min(eff, 5); // 跌停多于涨停，强制降档
+  add(
+    '赚钱效应',
+    25,
+    eff,
+    isAuctionWindow
+      ? `竞价涨停/冲板 ${Math.max(ztCount, sweepZtNear || 0)} · 跌停 ${dtCount}`
+      : `涨停 ${ztCount} · 跌停 ${dtCount} · 炸板率 ${zhaRate != null ? (zhaRate * 100).toFixed(0) + '%' : '-'}`,
+  );
 
   // 4. 连板高度 15
   let height;
@@ -337,10 +398,36 @@ export async function refreshTick() {
   let decliners = sum(sh?.decliners, sz?.decliners);
   let flat = sum(sh?.flat, sz?.flat);
   const sweep = state.marketSweep;
-  if (advancers == null && sweep && Date.now() - sweep.updatedAt < 5 * 60_000) {
+  // 收盘后 sweep 为 30 分钟一轮（盘中 5 分钟一轮）：此前写死 5/10 分钟过期，导致每次扫描 5 分钟后
+  // 上涨/下跌家数变 null（- / -）、环境分跳变、10 分钟后 ARMS 与 13 档分布整块消失。
+  const phaseNow = marketPhase();
+  const sweepTTL = phaseNow === 'closed' ? 24 * 3600_000 : 45 * 60_000;
+  const sweepValid = !!(sweep && Array.isArray(sweep.rows) && sweep.rows.length > 100 && Date.now() - sweep.updatedAt < sweepTTL);
+  if (advancers == null && sweepValid) {
     advancers = sweep.advancers;
     decliners = sweep.decliners;
     flat = sweep.flat;
+  }
+  // 备源（腾讯/新浪指数）不带分市场涨跌家数时，用全市场快照按代码前缀回填四大指数的涨/跌家数，消除顶部指数条「涨- / 跌-」
+  if (sweepValid && indices.some((i) => i.advancers == null)) {
+    const matchRule = {
+      '000001': (c) => /^6/.test(c),
+      '399001': (c) => /^[03]/.test(c),
+      '399006': (c) => /^30/.test(c),
+      '000688': (c) => /^68/.test(c),
+    };
+    for (const idx of indices) {
+      const fn = matchRule[idx.code];
+      if (!fn || idx.advancers != null) continue;
+      let a = 0, d = 0, f = 0;
+      for (const r of sweep.rows) {
+        if (!r.code || !Number.isFinite(r.pct) || r.price === 0 || !fn(r.code)) continue;
+        if (r.pct > 0) a++;
+        else if (r.pct < 0) d++;
+        else f++;
+      }
+      if (a + d + f > 0) { idx.advancers = a; idx.decliners = d; idx.flat = f; }
+    }
   }
 
   const { zt, zb } = state.pools;
@@ -357,9 +444,10 @@ export async function refreshTick() {
   const premium = computePremium(sweep, state.pools.prevZt);
   const jinji = computeJinji(state.pools);
 
-  // 涨跌分布 13 档（全市场扫描新鲜时计算）
+  // 涨跌分布 13 档 + 跌停池兜底计数（push2ex 跌停池接口在部分时段/非当日返回空数组时，由全市场快照真实跌停价兜底）
   let dist13 = null;
-  if (sweep && Date.now() - sweep.updatedAt < 10 * 60_000) {
+  let sweepDtCount = 0;
+  if (sweepValid) {
     const buckets = [
       ['跌停附近', (p) => p <= -9.7], ['跌7-10', (p) => p > -9.7 && p <= -7], ['跌5-7', (p) => p > -7 && p <= -5],
       ['跌3-5', (p) => p > -5 && p <= -3], ['跌1-3', (p) => p > -3 && p <= -1], ['微跌', (p) => p > -1 && p < 0],
@@ -367,8 +455,15 @@ export async function refreshTick() {
       ['涨3-5', (p) => p >= 3 && p < 5], ['涨5-7', (p) => p >= 5 && p < 7], ['涨7-10', (p) => p >= 7 && p < 9.7],
       ['涨停附近', (p) => p >= 9.7],
     ];
-    dist13 = buckets.map(([label, fn]) => ({ label, count: sweep.rows.filter((r) => Number.isFinite(r.pct) && fn(r.pct)).length }));
+    dist13 = buckets.map(([label, fn]) => ({ label, count: sweep.rows.filter((r) => Number.isFinite(r.pct) && r.price > 0 && fn(r.pct)).length }));
+    sweepDtCount = sweep.rows.filter((r) => {
+      if (!Number.isFinite(r.pct) || !(r.price > 0)) return false;
+      if (r.isST) return r.pct <= -4.85;
+      if (/^(30|68)/.test(String(r.code))) return r.pct <= -19.85;
+      return r.pct <= -9.85;
+    }).length;
   }
+  const dtCount = Math.max(state.pools.dt.length, sweepDtCount);
 
   // 昨日涨停股今日表现明细（溢价明细）
   let premiumDetail = null;
@@ -384,29 +479,71 @@ export async function refreshTick() {
   }
 
   // ARMS（TRIN）市场宽度：(上涨家数/下跌家数) ÷ (上涨成交额/下跌成交额)
-  // 依赖全市场扫描的涨/跌成交额，扫描超过 10 分钟视为不新鲜则不出数；
-  // 任一列为 0（如全红/全绿）时比值无意义，置 null。
   let arms = null;
+  let advAmountRatio = null;
   if (
-    sweep && Date.now() - sweep.updatedAt < 10 * 60_000 &&
+    sweepValid &&
     advancers > 0 && decliners > 0 && sweep.advAmount > 0 && sweep.decAmount > 0
   ) {
     arms = +((advancers / decliners) / (sweep.advAmount / sweep.decAmount)).toFixed(2);
+    advAmountRatio = +((sweep.advAmount / (sweep.advAmount + sweep.decAmount)) * 100).toFixed(0);
+  }
+  const breadthRatio = advancers != null && decliners != null && (advancers + decliners) > 0
+    ? advancers / (advancers + decliners)
+    : null;
+
+  const { minutes, dow } = shParts();
+  // 盘中全天成交额预测（9:35 起按交易分钟进度折算，解决盘中拿半天量比昨日全天量恒为 -50%~-95% 的失真）
+  const amountForecast = (() => {
+    if (!(amount2m > 0)) return null;
+    if (!isTradingDow(dow) || minutes < 575 || minutes >= 900) return null;
+    let elapsed = 0;
+    if (minutes > 570) elapsed += Math.min(minutes, 690) - 570;
+    if (minutes > 780) elapsed += Math.min(minutes, 900) - 780;
+    if (elapsed < 5) return null;
+    return Math.round((amount2m / elapsed) * 240);
+  })();
+
+  // 分时段同口径量能同比：
+  // 1) 9:15-9:35（竞价/开盘初）：优先用今日竞价量能 vs 近 5 日竞价中位数
+  // 2) 9:35-15:00（盘中）：用预测全天成交额 amountForecast vs state.prevAmount
+  // 3) 15:00 后（收盘）：用全天真实成交额 amount2m vs state.prevAmount
+  let envAmountDeltaPct = null;
+  let envAmountNote = '';
+  if (phaseNow === 'auction' || phaseNow === 'auction_end' || (isTradingDow(dow) && minutes >= 555 && minutes < 575)) {
+    try {
+      const aSnap = getAuctionByDate(state.tradingDay);
+      if (aSnap?.rows?.length) {
+        const ae = auctionEnergy(null, aSnap.rows, state.tradingDay);
+        if (ae?.ratio != null) {
+          envAmountDeltaPct = (ae.ratio - 1) * 100;
+          envAmountNote = '竞价同刻';
+        }
+      }
+    } catch { /* ignore */ }
+  } else if (amountForecast && state.prevAmount > 0) {
+    envAmountDeltaPct = (amountForecast / state.prevAmount - 1) * 100;
+    envAmountNote = '预测全天';
+  } else if (state.prevAmount && amount2m > 0) {
+    envAmountDeltaPct = (amount2m / state.prevAmount - 1) * 100;
   }
 
+  const sweepZtNear = dist13 ? (dist13[12]?.count || 0) : 0;
   const env = envScore({
     advancers, decliners, ztCount,
-    dtCount: state.pools.dt.length,
+    dtCount,
     zhaRate, maxLianban,
-    amountDeltaPct: state.prevAmount && amount2m > 0 ? (amount2m / state.prevAmount - 1) * 100 : null,
+    amountDeltaPct: envAmountDeltaPct,
+    amountNote: envAmountNote,
     premiumAvg: premium ? premium.avg : null,
+    phase: phaseNow,
+    sweepZtNear,
   });
 
   // 情绪周期定位（统一从 emotion.js 取，与复盘页/盘前页/计划卡同源）
-  const cycle = cycleStage({ ztCount, dtCount: state.pools.dt.length, zhaRate, maxLianban, premium });
+  const cycle = cycleStage({ ztCount, dtCount, zhaRate, maxLianban, premium });
 
   const emotionScoreVal = emotionScore({ ztCount, zhaRate, maxLianban, premium, advancers, decliners });
-  const { minutes, dow } = shParts();
   if (amount2m > 0 && isTradingDow(dow) && minutes >= 905) saveDaily(state.tradingDay, amount2m);
   if (state.tradingDay && isTradingDow(dow) && minutes >= 905) saveEmotion(state.tradingDay, emotionScoreVal, cycle.stage);
   const amtStats = amountStats();
@@ -418,7 +555,8 @@ export async function refreshTick() {
   const idxPcts = indices.filter((i) => i.pct != null);
   const whiteLine = idxPcts.length ? +(idxPcts.reduce((a2, i) => a2 + i.pct, 0) / idxPcts.length).toFixed(2) : null;
   // 冰点反转监控：情绪低温（≤25 分）即亮灯，叠加地量（较20日均 ≤-15%）为历史级冰点
-  const amtVs20 = amtStats?.avg20 && amount2m > 0 ? +((amount2m / amtStats.avg20 - 1) * 100).toFixed(1) : null;
+  const effTotalAmt = amountForecast || amount2m;
+  const amtVs20 = amtStats?.avg20 && effTotalAmt > 0 ? +((effTotalAmt / amtStats.avg20 - 1) * 100).toFixed(1) : null;
   let iceAlert = null;
   if (emotionScoreVal <= 25) {
     iceAlert = amtVs20 != null && amtVs20 <= -15
@@ -426,35 +564,165 @@ export async function refreshTick() {
       : { level: 'normal', score: emotionScoreVal, msg: '情绪冰点区（' + emotionScoreVal + ' 分）：观望或极小仓，等溢价转正' };
   }
 
+  // ── 借鉴开源游资复盘台：日内极端情绪雷达（🍜 大面榜/天地板/炸板巨面/昨板核按钮 + 🚀 大长腿/地天板/翘板）──
+  let extremeRadar = null;
+  if (sweepValid) {
+    const prevZtMap = new Map((state.pools.prevZt || []).map((z) => [String(z.code), z]));
+    const zbSet = new Set((state.pools.zb || []).map((z) => String(z.code)));
+    const bigNoodles = [];
+    const bigLegs = [];
+    let tianDiCount = 0;
+    let diTianCount = 0;
+    for (const r of sweep.rows) {
+      if (!r || !r.code || !(r.price > 0) || !(r.prevClose > 0) || !Number.isFinite(r.pct)) continue;
+      const is20 = /^(30|68)/.test(String(r.code));
+      const lim = r.isST ? 0.05 : is20 ? 0.20 : 0.10;
+      const highPct = r.high > 0 ? +(((r.high - r.prevClose) / r.prevClose) * 100).toFixed(2) : r.pct;
+      const lowPct = r.low > 0 ? +(((r.low - r.prevClose) / r.prevClose) * 100).toFixed(2) : r.pct;
+      const drawdown = r.high > 0 ? +(((r.price - r.high) / r.high) * 100).toFixed(2) : 0;
+      const rebound = r.low > 0 ? +(((r.price - r.low) / r.low) * 100).toFixed(2) : 0;
+      const touchUp = r.high >= +(r.prevClose * (1 + lim) - 0.015).toFixed(2) || zbSet.has(String(r.code));
+      const touchDown = r.low > 0 && r.low <= +(r.prevClose * (1 - lim) + 0.015).toFixed(2);
+      const prevZ = prevZtMap.get(String(r.code));
+
+      // 1) 大面股识别：天地板 / 炸板巨面 / 昨板核按钮 / 冲高回落≥9.5%
+      const noodleThresh = is20 ? -12.5 : -9.0;
+      if (
+        (touchUp && r.pct <= (is20 ? -12 : -7.5)) ||
+        (touchUp && drawdown <= (is20 ? -11 : -8.0)) ||
+        (prevZ && r.pct <= -7.0) ||
+        drawdown <= noodleThresh
+      ) {
+        let tag = '🍜冲高大面';
+        if (touchUp && (touchDown || r.pct <= (is20 ? -15 : -8.5))) {
+          tag = '💥天地板';
+          tianDiCount++;
+        } else if (touchUp && drawdown <= -8.0) {
+          tag = '💣炸板巨面';
+        } else if (prevZ && r.pct <= -7.0) {
+          tag = `🔪昨${prevZ.lianban || 1}板核按钮`;
+        }
+        bigNoodles.push({
+          code: r.code,
+          name: r.name,
+          pct: +r.pct.toFixed(2),
+          highPct,
+          drawdown,
+          tag,
+          lianban: prevZ?.lianban || 0,
+        });
+      }
+
+      // 2) 大长腿/弱转强识别：地天板 / 跌停翘板 / 深水拉起≥7.5%且红盘(或接近红盘)
+      const legThresh = is20 ? 11.0 : 7.5;
+      if (
+        (touchDown && rebound >= 4.0) ||
+        (lowPct <= -5.5 && rebound >= legThresh && r.pct >= -1.0)
+      ) {
+        let tag = '🚀深水大长腿';
+        if (touchDown && (touchUp || r.pct >= (is20 ? 18.5 : 9.3))) {
+          tag = '🔥地天板';
+          diTianCount++;
+        } else if (touchDown && rebound >= 4.0) {
+          tag = '⚡跌停翘板';
+        }
+        bigLegs.push({
+          code: r.code,
+          name: r.name,
+          pct: +r.pct.toFixed(2),
+          lowPct,
+          rebound,
+          tag,
+        });
+      }
+    }
+    bigNoodles.sort((a, b) => a.drawdown - b.drawdown || a.pct - b.pct);
+    bigLegs.sort((a, b) => b.rebound - a.rebound || b.pct - a.pct);
+    const noodleCount = bigNoodles.length;
+    const legCount = bigLegs.length;
+    const warning = tianDiCount >= 2 || noodleCount >= 18
+      ? `🚨 日内极端亏钱效应扩散（大面 ${noodleCount} 家${tianDiCount ? ` · 天地板 ${tianDiCount} 家` : ''}），严禁追高打杂毛后排板`
+      : diTianCount >= 1 || legCount >= 8
+        ? `🔥 日内深水承接/翘板资金活跃（大长腿 ${legCount} 家${diTianCount ? ` · 地天板 ${diTianCount} 家` : ''}），留意核心人气股分歧转一致`
+        : noodleCount >= 8
+          ? `⚠️ 日内已有 ${noodleCount} 家冲高大面/核按钮，追涨需看封单与换手承接`
+          : '✓ 日内极端大面较少，情绪容错率正常';
+    extremeRadar = {
+      noodleCount,
+      legCount,
+      tianDiCount,
+      diTianCount,
+      warning,
+      bigNoodles: bigNoodles.slice(0, 6),
+      bigLegs: bigLegs.slice(0, 6),
+    };
+  }
+
+  // ── 借鉴开源复盘面板：🌀 电风扇轮动指数 vs 🔥 主线持续性指数 + 动态情绪安全封单线 ──
+  const rotationRegime = (() => {
+    const countByTheme = (list) => {
+      const m = new Map();
+      for (const x of list || []) {
+        const key = (x.themes && x.themes[0]) || x.industry || null;
+        if (!key || key === '—' || key === '其他') continue;
+        m.set(key, (m.get(key) || 0) + 1);
+      }
+      return [...m.entries()].sort((a, b) => b[1] - a[1]);
+    };
+    const todayThemes = countByTheme(state.pools.zt);
+    const prevThemes = countByTheme(state.pools.prevZt);
+    const top3 = todayThemes.slice(0, 3);
+    const prevTop4Set = new Set(prevThemes.slice(0, 4).map((x) => x[0]));
+    const top3Sum = top3.reduce((s, x) => s + x[1], 0);
+    const top3Concentration = ztCount > 0 ? Math.round((top3Sum / ztCount) * 100) : 0;
+    const overlapCount = top3.filter((x) => prevTop4Set.has(x[0])).length;
+    const overlapPct = top3.length > 0 && prevTop4Set.size > 0
+      ? Math.round((overlapCount / Math.min(3, top3.length)) * 100)
+      : 50;
+    let mode = 'mixed';
+    let label = '⚖️ 双线轮动/分化局';
+    let tactic = '主线与支线轮动共存，前排龙头看承接，后排跟风冲高及时兑现';
+    if (overlapPct >= 60 && (top3Concentration >= 38 || maxLianban >= 5)) {
+      mode = 'mainline';
+      label = '🔥 主线强持续局';
+      tactic = '主线高度聚焦且隔日持续，敢于聚焦前排核心龙头，不做冷门杂毛补涨';
+    } else if (overlapPct <= 34 && top3Concentration < 42) {
+      mode = 'fan';
+      label = '🌀 电风扇高速轮动局';
+      tactic = '板块一日游特征明显（昨强今弱），严禁追涨昨日高潮方向，只做分歧回踩低吸或新启动卡位首板';
+    }
+    return {
+      mode,
+      label,
+      overlapPct,
+      top3Concentration,
+      topThemes: top3.map(([name, count]) => ({ name, count })),
+      prevTopThemes: prevThemes.slice(0, 3).map(([name, count]) => ({ name, count })),
+      tactic,
+    };
+  })();
+
+  const sealThreshold = dynamicSealThreshold(emotionScoreVal);
+
   state.tick = {
     phase: marketPhase(),
     tradingDay: state.tradingDay,
     indices,
     amount2m,
     prevAmount: state.prevAmount,
-    amountDeltaPct: state.prevAmount && amount2m > 0 ? (amount2m / state.prevAmount - 1) * 100 : null,
+    amountDeltaPct: envAmountDeltaPct != null ? envAmountDeltaPct : (state.prevAmount && amount2m > 0 ? (amount2m / state.prevAmount - 1) * 100 : null),
     // 量能评估（同花顺范式）：多周期均额对比 + 盘中预测全天成交额
     amountAvg5: amtStats?.avg5 ?? null,
     amountAvg20: amtStats?.avg20 ?? null,
     amountAvg60: amtStats?.avg60 ?? null,
     amountAvgSamples: amtStats?.samples ?? 0,
-    amountVsAvg20: amtStats?.avg20 && amount2m > 0 ? +((amount2m / amtStats.avg20 - 1) * 100).toFixed(1) : null,
-    amountForecast: (() => {
-      if (!(amount2m > 0)) return null;
-      const { minutes, dow } = shParts();
-      // 仅交易日盘中有效：周末/收盘后/开盘前都不做外推（否则会把收盘额当成预测额）
-      if (!isTradingDow(dow) || minutes < 600 || minutes >= 900) return null;
-      // 交易分钟：9:30-11:30(120) + 13:00-15:00(120) = 240 分钟，按已走时长线性外推
-      let elapsed = 0;
-      if (minutes > 570) elapsed += Math.min(minutes, 690) - 570;
-      if (minutes > 780) elapsed += Math.min(minutes, 900) - 780;
-      if (elapsed < 30) return null;
-      return Math.round((amount2m / elapsed) * 240);
-    })(),
+    amountVsAvg20: amtStats?.avg20 && effTotalAmt > 0 ? +((effTotalAmt / amtStats.avg20 - 1) * 100).toFixed(1) : null,
+    amountForecast,
     advancers, decliners, flat,
-    arms, armsInfo: armsLabel(arms),
+    arms, armsInfo: armsLabel(arms, breadthRatio), armsTag: armsTag(arms, breadthRatio),
+    advAmountRatio,
     ztCount,
-    dtCount: state.pools.dt.length,
+    dtCount,
     zbCount,
     zhaRate,
     maxLianban,
@@ -473,6 +741,9 @@ export async function refreshTick() {
     yellowLine,
     whiteLine,
     iceAlert,
+    extremeRadar,
+    rotationRegime,
+    sealThreshold,
     updatedAt: Date.now(),
     tradingDay: state.tradingDay,
   };
@@ -498,7 +769,24 @@ export async function runSweep() {
         return null;
       });
     }
-    if (!snap) snap = await sinaFullSweep();
+    if (!snap || !(snap.rows?.length >= 1000)) {
+      snap = await sinaFullSweep().catch((e) => {
+        console.warn('[sweep] 新浪全市场扫描失败', e.message);
+        return null;
+      });
+    }
+    // 新浪被限流返回空数组/残缺页（rows < 1000）时，自动回退东财 clist 全量扫描
+    if (!snap || !(snap.rows?.length >= 1000)) {
+      snap = await emFullSweep().catch((e) => {
+        console.warn('[sweep] 东财备源全市场扫描失败', e.message);
+        return null;
+      });
+    }
+    // 防空快照锁死 30 分钟：不足 1000 只一律视为扫描失败，绝不覆盖 state.marketSweep
+    if (!snap || !(snap.rows?.length >= 1000)) {
+      console.warn('[sweep] 本轮扫描未拿到有效快照(rows=' + (snap?.rows?.length || 0) + ')，保留旧快照待下轮重试');
+      return;
+    }
     // 空数据防污染：非竞价时段拿到"全场 0 涨 0 跌"快照（盘前重置/源故障）时丢弃，
     // 保留上一份有效快照（否则 9:05-9:15 的预演数据会被清零；竞价窗由东财扫描接管，不适用此保护）
     const allFlat = snap.rows.length > 100 && snap.advancers === 0 && snap.decliners === 0;
@@ -507,6 +795,7 @@ export async function runSweep() {
       return;
     }
     state.marketSweep = snap;
+    saveSweepCache(snap);
     if (prevCount === 0) console.log('[sweep] 首次全市场快照：', state.marketSweep.total, '只');
     // 竞价快照·时间驱动采集（渐进存档 + 9:25 定稿 + 结论定格）：此前整条链挂在 /api/auction
     // 请求上，没人开雷达页 → 定稿缺席 → 全天预演口径，"竞价涨幅"列=盘中实时涨幅（11-12 全天错）。
@@ -539,6 +828,7 @@ const EMOTION_FILE = path.join(DATA_DIR, 'emotion-history.json');
 // 竞价窗(9:20-9:30)内每轮 sweep（30 秒一轮）顺带扫描+落盘：auction 阶段渐进存档、
 // auction_end 阶段定稿并定格竞价结论（verdict/strategies 与 /api/auction 定稿同口径）。
 let auctionTickDay = '';
+let lhbAutoDay = ''; // 游资龙虎榜每日自动补档幂等（2026-11-19）
 function auctionSnapshotTick(phase) {
   // 只在竞价窗内执行（11-13 凌晨实测踩坑：无 phase 门控时，closed 阶段的 sweep 也进来，
   // 把"昨日涨幅模拟高开"的 preview 档写进存档，污染次日量能中位数基准）
@@ -562,6 +852,13 @@ function auctionSnapshotTick(phase) {
         console.log('[auction] 定稿(定时器)', day, '·', fresh.rows.length, '只 · 结论已定格');
       }
       saveAuctionSnapshot(day, payload, true);
+      if (phase === 'auction_end') {
+        // 9:25 竞价结束自动定稿不可变作战单 BattleCard（幂等，若已定稿则不覆盖）
+        try {
+          const fb = freezeBattleCard(state, payload, { day });
+          if (fb?.ok && !fb.reused) console.log('[battlecard] 9:25 自动定稿成功:', day, fb.card?.picks?.length || 0, '只');
+        } catch (e) { console.warn('[battlecard] 自动定稿跳过:', e.message); }
+      }
     })
     .catch(() => { /* 采集失败下一轮 sweep 再试 */ });
 }
@@ -678,6 +975,11 @@ function phaseIntervals() {
 export function startScheduler(broadcast) {
   loadDaily();
   loadIndustryMap();
+  const cachedSweep = loadSweepCache();
+  if (cachedSweep && !state.marketSweep) {
+    state.marketSweep = cachedSweep;
+    console.log('[sweep] 已加载本地缓存快照：', cachedSweep.rows.length, '只');
+  }
   let poolsLoaded = false;
   let historyKicked = false;
   let tickBusy = false;
@@ -688,8 +990,12 @@ export function startScheduler(broadcast) {
     if (marketPhase() === 'closed' && state.tick && Date.now() - state.tick.updatedAt < 55_000) return; // 收盘降频
     tickBusy = true;
     try {
+      if (!poolsLoaded) {
+        await refreshPools();
+        poolsLoaded = true;
+        broadcast('pools', state.pools);
+      }
       await refreshTick();
-      if (!poolsLoaded) await refreshPools();
       state.stats.lastTickAt = Date.now();
       state.updatedAt = Date.now();
       broadcast('tick', state.tick);
@@ -700,12 +1006,18 @@ export function startScheduler(broadcast) {
     }
   }
 
+  let lastPoolsOkAt = 0;
   async function poolsOnce() {
     if (poolsBusy) return;
+    // 2026-11-29 性能修复：收盘后（含周末/节假日）池与全市场异动不会变化，
+    // 10s 全量 refreshPools（含 4700 只全市场扫描 + 转债 312 只行情链路）纯烧 CPU。
+    // 收盘态降到 10 分钟一轮；交易时段节奏不变（盘后 15:00-23:59 同样受益）。
+    if (marketPhase() === 'closed' && Date.now() - lastPoolsOkAt < 10 * 60_000) return;
     poolsBusy = true;
     try {
       await refreshPools();
       poolsLoaded = true;
+      lastPoolsOkAt = Date.now();
       broadcast('pools', state.pools);
     } catch (e) {
       console.error('[pools]', e.message);
@@ -717,8 +1029,13 @@ export function startScheduler(broadcast) {
   let sweepBusy = false;
   let lastSweepTry = 0;
   async function sweepOnce() {
+    if (!historyKicked && (state.marketSweep || Object.keys(industryState.map || {}).length > 1000)) {
+      historyKicked = true;
+      ensureHistoryStarted(() => { const fromMap = Object.keys(industryState.map || {}); if (fromMap.length > 1000) return fromMap; return state.marketSweep ? state.marketSweep.rows.map((r) => r.code) : null; });
+      ensureIndustryMapStarted();
+    }
     if (sweepBusy) return;
-    if (state.marketSweep && Date.now() - state.marketSweep.updatedAt < phaseIntervals().sweep - 500) return;
+    if (state.marketSweep?.rows?.length >= 1000 && Date.now() - state.marketSweep.updatedAt < phaseIntervals().sweep - 500) return;
     // 竞价窗放宽尝试间隔（东财全量扫描本身 ~25-35 秒，inFlight 防重入；5 分钟间隔会错过竞价）
     const minGap = (marketPhase() === 'auction' || marketPhase() === 'auction_end') ? 25_000 : 110_000;
     if (Date.now() - lastSweepTry < minGap) return;
@@ -726,6 +1043,10 @@ export function startScheduler(broadcast) {
     sweepBusy = true;
     try {
       await runSweep();
+      if (state.marketSweep) {
+        await refreshTick().catch(() => {});
+        broadcast('tick', state.tick);
+      }
       if (!historyKicked && state.marketSweep) {
         historyKicked = true;
         ensureHistoryStarted(() => { const fromMap = Object.keys(industryState.map || {}); if (fromMap.length > 1000) return fromMap; return state.marketSweep ? state.marketSweep.rows.map((r) => r.code) : null; });
@@ -827,6 +1148,10 @@ export function startScheduler(broadcast) {
     }
   }
 
+  // 启动即刻触发首轮池/快照/全市场扫描，避免收盘模式下等 60 秒首个 interval 才出数据
+  poolsOnce().then(() => tickOnce()).catch(() => {});
+  sweepOnce().catch(() => {});
+
   // 全部用 setInterval：回调抛错或单次挂起都不会终止后续调度
   setInterval(() => { tickOnce(); }, phaseIntervals().tick);
   setInterval(() => { poolsOnce(); }, 10_000);
@@ -844,7 +1169,9 @@ export function startScheduler(broadcast) {
       }
     } catch { /* 同步失败下轮再试 */ }
   };
-  setTimeout(syncShares, 20_000);
+  // 启动即预热 natflow 内存缓存（读盘 <5ms），保证手机端首开国家队ETF秒出
+  buildNatFlow(false).catch(() => {});
+  setTimeout(syncShares, 5_000);
   setInterval(syncShares, 2 * 3600_000);
   // ETF 作战盘中调度（2026-11-09）：60s 一轮，热 /api/etfops 缓存 + 新买入信号推 Bark（etfops.js 内部节流）
   setInterval(async () => {
@@ -856,6 +1183,8 @@ export function startScheduler(broadcast) {
       if (ph === 'auction_end') await buildWatchAuctionAlert(state).catch(() => {});
       // 可转债追击：盘中新封板正股 → 对应转债 T+0 即时提醒（映射内，一天每票一次）
       if (ph === 'open' || ph === 'auction_end') await covPushCheck(state).catch(() => {});
+      // 自选/持仓 炸板提醒（2026-11-20）：炸板池 ∩（自选∪持仓），每票每天一次
+      await zhaWatchCheck(state, ph).catch(() => {});
       // 可转债追击 P1：映射内正股炸板 → 转债兑现/离场提醒（open 时段，一天每票一次）
       if (ph === 'open') await covZhaCheck(state).catch(() => {});
       // 竞价三剑客：9:25-9:30 竞价定稿后选三只（一天一次）
@@ -866,6 +1195,73 @@ export function startScheduler(broadcast) {
       if (_m2 >= 905 || (ph === 'closed' && _m2 >= 60)) await buildTomorrowWatch(state).catch(() => {});
       // LOF 套利（2026-11-13 集成）：份额Δ/净值/行情日刷 + 14:45 精选推送（文件幂等）+ T+2 回填
       await lofmonTick(state).catch(() => {});
+      // 持仓监控推送（2026-11-15 P0-4）：交易日志未平仓的止损/目标位盘中自动盯（单票 2h 冷却）
+      await holdingsCheck(ph).catch(() => {});
+      // 每周自动复盘（2026-11-15 P1）：周六 10:00 推信号源近况+下周日历；周日/周一同时段补跑
+      // （电脑周末常不开机错过主窗口；weekly.js 内有「本周已生成」守卫，不会重复推）
+      const _dow = shParts().dow;
+      if ((_dow === 6 || _dow === 0 || _dow === 1) && _m2 >= 600 && _m2 <= 620) await buildWeeklyReview(state).catch(() => {});
+      // 纳指场外限额变化推送（2026-11-22）：限额数据 21:20 由 nasdaq-signal 任务刷新，22:15 后 diff 一次
+      // （放宽 🔓=normal 提醒补买窗口 / 收紧 🔒=low；内部 day 幂等，首跑只记水位）
+      if (_m2 >= 1335) await nasdaqLimitsWatch().catch(() => {});
+      // 财联社电报 A 级加急推送（2026-11-15 P1：内部 2 分钟节流，重启首拉只记水位不轰炸）
+      try {
+        const { telegraphCheck } = await import('./cls.js');
+        const fresh = await telegraphCheck();
+        if (fresh && fresh.length && (ph === 'open' || ph === 'auction_end')) {
+          for (const f of fresh.slice(0, 3)) {
+            sendPush({ title: '🔴 加急 · ' + (f.title || f.content).slice(0, 30), body: (f.content || f.title).slice(0, 120) + (f.stocks.length ? ` · 关联：${f.stocks.join('/')}` : ''), priority: 'normal' }).catch(() => {});
+          }
+        }
+      } catch { /* 可选源 */ }
+      // ETF 买点提醒（2026-11-16）：交易日 08:35/14:30/15:10 三次重算全景，新进长线买点区 → Bark
+      if (_dow !== 0 && _dow !== 6 && [515, 870, 910].includes(_m2)) {
+        try {
+          const { etfvalBuyCheck } = await import('./etfval.js');
+          const rr = await etfvalBuyCheck();
+          if (rr && rr.fresh?.length) console.log('[etfval] 买点提醒', rr.fresh.length, '只:', rr.fresh.slice(0, 5).map((x) => x.name).join('/'));
+        } catch { /* 可选 */ }
+      } // ← 2026-11-19 修：此处缺右括号，护城河/事件/抢筹监控被错误嵌进 ETF 买点的 3 分钟门控（19:30 事件推送与 9:20-9:25 抢筹从未执行）
+      // 寡头护城河低估提醒（2026-11-17）：16 家真护城河，新进低估区 → Bark
+      try {
+        const mr = await moatDailyCheck();
+        if (mr && mr.fresh?.length) console.log('[moat] 低估提醒', mr.fresh.length, '只:', mr.fresh.map((x) => x.name).join('/'));
+      } catch { /* 可选 */ }
+      // 大事件提醒（2026-11-17）：昨晚 19:30 推明日、今晨 08:35 推今日（各一天一次）
+      await eventsAlertCheck().catch(() => {});
+      // 一进二竞价抢筹监控（2026-11-18）：9:20-9:25 竞价窗内跳变检测（候选=昨日首板）
+      if (ph === 'auction' && _m2 >= 560 && _m2 <= 566) {
+        try {
+          const ra = await yijinerAuctionWatch(state.marketSweep?.rows || []);
+          if (ra && ra.length) console.log('[yijiner] 抢筹', ra.length, '只:', ra.map((x) => x.name).join('/'));
+        } catch { /* 可选 */ }
+      }
+      // 股债交汇提醒（2026-11-20）：早 8:40 + 收盘 15:30 检查（指数日更），深分化后进带/穿越 → Bark
+      if ([520, 930].includes(_m2)) {
+        try {
+          const { convergeCheck } = await import('./converge.js');
+          const fc = await convergeCheck();
+          if (fc) console.log('[converge] 提醒', fc.kind, fc.ratio);
+        } catch { /* 可选 */ }
+      }
+      // 一进二每日存档+推送（2026-11-19）：9:26 竞价定稿后落盘 data/yijiner/（文件幂等，一天一次）
+      if (ph === 'auction_end' && _m2 >= 566) await saveYijinerArchive().catch(() => {});
+      // 游资龙虎榜每日自动补档（2026-11-19 datahealth 发现：只按需拉，漏 9 天）——15:15-15:30 收盘后拉 T-1 并落盘
+      if (ph === 'closed' && _m2 >= 915 && _m2 <= 930 && lhbAutoDay !== shParts().ymd) {
+        lhbAutoDay = shParts().ymd;
+        const ld = state.pools?.prevDate;
+        if (/^\d{8}$/.test(ld || '') && !fs.existsSync(path.join(__dirname, '..', 'data', 'lhb', ld + '.json'))) {
+          try {
+            const { fetchLhbDetail } = await import('./em.js');
+            const data = await fetchLhbDetail(ld);
+            if (data?.stocks?.length) {
+              fs.mkdirSync(path.join(__dirname, '..', 'data', 'lhb'), { recursive: true });
+              fs.writeFileSync(path.join(__dirname, '..', 'data', 'lhb', ld + '.json'), JSON.stringify(data));
+              console.log('[lhb] 自动补档', ld, data.stocks.length, '只');
+            }
+          } catch { /* 可选源 */ }
+        }
+      }
     } catch { /* 失败下轮再试 */ }
   }, 60_000);
   // 宽基ETF盘中放量监控（2026-11-07）：5 分钟一轮，基准=昨日同刻累计/线性外推，

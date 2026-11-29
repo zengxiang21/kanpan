@@ -90,6 +90,19 @@ const TIER = (s) => (s >= 75 ? '高危' : s >= 60 ? '偏高' : s >= 45 ? '中等
  * @returns {Promise<{industries:Array, marginDate:string, note:string}>}
  */
 export async function buildLeekIndex(state, opts = {}) {
+  // 2026-11-29 性能修复：慢源是 buildMarginHeavy（两融 Top500 明细，T+1 日频数据），
+  // 冷调 ~3s 且每次进页面都现拉。加 120s TTL + in-flight 合并（TEST 注入路径不走缓存）。
+  if (!opts.marginRows) {
+    if (leekCache.data && Date.now() - leekCache.at < 120_000) return leekCache.data;
+    if (leekBusy) return leekBusy;
+  }
+  return (leekBusy = _buildLeekIndex(state, opts)).finally(() => { leekBusy = null; });
+}
+
+let leekCache = { at: 0, data: null };
+let leekBusy = null;
+
+async function _buildLeekIndex(state, opts = {}) {
   const marginRes = opts.marginRows
     ? { rows: opts.marginRows, date: opts.marginDate || 'TEST' }
     : await buildMarginHeavy(state?.tradingDay, [], TOP_N).catch(() => ({ rows: [] }));
@@ -220,9 +233,11 @@ export async function buildLeekIndex(state, opts = {}) {
   }
 
   out.sort((a, b) => b.score - a.score);
-  return {
+  const result = {
     industries: out.slice(0, 12),
     marginDate,
     note: '代理口径（原版用股吧发言数据，免费源不可得）：融资余额占流通比 40% + 换手 20% + 炸板率 15% + 小盘占比 15% + 连板高度 10%。浓度越高=散户杠杆与投机情绪越聚集，回避高位高浓度板块。强平多米诺：担保比=流通市值/融资余额，标注各警戒线还需再跌百分之几。两融数据 T+1。',
   };
+  leekCache = { at: Date.now(), data: result };
+  return result;
 }

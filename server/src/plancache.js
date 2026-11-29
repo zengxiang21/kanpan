@@ -76,9 +76,27 @@ export async function refreshPlanCache(state) {
 }
 
 // 指定 codes 的作战卡（手动模式，实时计算带 15s 超时）
+// 2026-11-29 性能修复：此前每次进页面都现算现拉（buildPlans 内部逐票拉行情），一次 2~3.5s，
+// 且前端同屏会并发多份重复请求。加 60s TTL 缓存 + 同 key in-flight 合并（口径与自动档 60s 调度一致）。
+const manualCache = new Map(); // key: codes 排序串 → { at, plans }
+const manualBusy = new Map();  // key → Promise
+
 export async function buildPlansWithTimeout(codes, state) {
-  return Promise.race([
-    buildPlans(codes, state),
+  const key = [...codes].sort().join(',');
+  const hit = manualCache.get(key);
+  if (hit && Date.now() - hit.at < 60_000) return hit.plans;
+  if (manualBusy.has(key)) return manualBusy.get(key);
+  const p = Promise.race([
+    buildPlans(codes, state).then((plans) => {
+      manualCache.set(key, { at: Date.now(), plans });
+      if (manualCache.size > 40) {
+        const oldest = [...manualCache.entries()].sort((a, b) => a[1].at - b[1].at)[0];
+        if (oldest) manualCache.delete(oldest[0]);
+      }
+      return plans;
+    }),
     new Promise((res) => setTimeout(() => res([]), 15_000)),
-  ]);
+  ]).finally(() => manualBusy.delete(key));
+  manualBusy.set(key, p);
+  return p;
 }
