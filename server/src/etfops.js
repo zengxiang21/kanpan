@@ -483,14 +483,22 @@ async function buildRotation(qdiiPrem = {}, envLevel = 'cool', day = shDay()) {
     const prem = qdiiPrem[item.code] ?? null;
     const sr = srLevels(bars, price);
 
-    // 统一四重过滤（前复权 + 溢价>3% + 过热/高拥挤刹车）
+    // 统一过滤（前复权 + 溢价>3% + 过热/高拥挤刹车）
+    // 2026-11-30 集成 V5「V型重启豁免」(walk-forward 886 日验证,docs/ETF动量优化walk-forward-20261129.md):
+    // 站稳 MA20 ∧ ret5≥4 ∧ ret20≥2 时豁免「动量转负」,允许 V 型重启标的入围(排名仍由 20 日加权 OLS 说了算,
+    // 豁免只补入围资格)。过热/拥挤/溢价闸保留不豁免;实盘 886 日回测累计 159.3% vs 基线 115.1%,回撤 21.9% vs 30.0%。
+    // 闸门顺序调整:溢价/过热/拥挤前置(豁免后仍需逐项过闸),对原先被挡标的的「挡/放」结果不变,仅拦截标签更准确。
     let blockReason = null;
+    let reboundQ = false;
     if (!aboveMa20) blockReason = '破MA20';
-    else if (!reg || reg.score <= 0) blockReason = '动量转负';
-    else if (reg.score > 500) blockReason = '斜率过热(>500)';
     else if (prem != null && prem > 3.0) blockReason = `溢价${prem}%过高`;
     else if (ret20 != null && ret20 > 25) blockReason = '20日过热防追高';
     else if (crowdPct != null && crowdPct > 90 && (ret20 ?? 0) > 18) blockReason = `拥挤${crowdPct}%防接棒`;
+    else if (!reg || reg.score <= 0) {
+      if ((ret5 ?? 0) >= 4 && (ret20 ?? -1) >= 2) reboundQ = true;
+      else blockReason = '动量转负';
+    }
+    else if (reg.score > 500) blockReason = '斜率过热(>500)';
 
     return {
       code: item.code,
@@ -522,6 +530,7 @@ async function buildRotation(qdiiPrem = {}, envLevel = 'cool', day = shDay()) {
       premWarn: prem != null && prem > 3.0,
       sr,
       qualified: !blockReason,
+      reboundQ,
       blockReason,
     };
   };
@@ -1703,6 +1712,56 @@ export async function buildEtfops(state, opts = {}) {
     backfillArchives();
   } catch { /* 存档失败不影响页面 */ }
 
+  // ── 今日作战清单（2026-11-30 用户：各板块推荐重复严重——28 个槽位去重后仅 ~18 只、~10 条赛道，买不过来）──
+  // 合并 主仓/辅仓/低吸/短线/长线 五路候选，同 ETF 只出现一次（角色优先级取靠前者），
+  // 再做赛道级去重：rotation 池用 cluster，池外基金按 BET_MAP 映射（纳指/标普=美股、恒科/中概/恒生=港股科技、
+  // 电池/新能源车=新能源、南方原油=原油……）。输出 ≤6 条，每条一句执行提示；下方各板块明细保留不动。
+  const BET_MAP = {
+    '513100': '美股', '513500': '美股',
+    '513130': '港股科技', '513050': '港股科技', '159920': '港股科技',
+    '501018': '原油', '162411': '原油',
+    '159755': '新能源', '516160': '新能源', '159875': '新能源',
+    '515790': '光伏',
+  };
+  const betKeyOf = (code, fallback) => {
+    const rot = ROTATION_POOL.find((x) => x.code === code);
+    if (rot?.cluster) return rot.cluster;
+    if (BET_MAP[code]) return BET_MAP[code];
+    return fallback || code;
+  };
+  const bookSeen = new Set();
+  const book = [];
+  const bookPush = (r, role, hint) => {
+    if (!r?.code || book.length >= 6) return;
+    const bet = betKeyOf(r.code, r.cluster);
+    if (bookSeen.has(r.code) || bookSeen.has(bet)) return;
+    bookSeen.add(r.code); bookSeen.add(bet);
+    book.push({
+      code: r.code, name: r.name, role, bet,
+      price: r.price ?? null,
+      signal: r.signal || r.suggestion || null,
+      hint: hint || null,
+      reboundQ: !!r.reboundQ,
+    });
+  };
+  for (const t of (rotation?.targets || []).slice(0, 2)) {
+    bookPush(t, t?.safeHaven ? '避险仓' : (book.length === 0 ? '主仓' : '辅仓'),
+      t?.execHint || (t === rotation?.targets?.[0] ? rotation?.bufferNote : null));
+  }
+  // 低吸候选按分取优,但系统自身已劝退的(提示含「放弃/慎接/勿买」)不进买入清单——宁缺勿错
+  const bookHintBad = (h) => /放弃|慎接|勿买|禁买|慎追|破位/.test(String(h || ''));
+  const dipSorted = [...(dip || [])].sort((a, b) => (b.dipScore ?? -1) - (a.dipScore ?? -1));
+  const dipBest = dipSorted.find((r) => !bookHintBad(r.execHint) && !bookHintBad(r.signal));
+  bookPush(dipBest, '低吸', dipBest?.execHint || (dipBest ? `回踩 ≤${dipBest.pbBuy ?? '—'} 分批` : null));
+  const shortBuy = (short || []).find((r) => r.signal === '低吸买' || r.signal === '突破买');
+  bookPush(shortBuy, '短线', shortBuy ? (shortBuy.execHint || shortBuy.signalNote || shortBuy.signal) : null);
+  const longBest = [...(stateLong || [])].sort((a, b) => (b.score ?? -1) - (a.score ?? -1))[0];
+  bookPush(longBest, '长线观察', longBest ? String(longBest.suggestion || longBest.plan || '').split('·')[0].trim() : null);
+  const todaysBook = {
+    rows: book,
+    note: '同赛道只取一只（角色优先级：主仓>辅仓>低吸>短线>长线观察）；⟳=V型重启豁免入池。明细与执行位见下方各板块。',
+  };
+
   const out = {
     day,
     updatedAt: now,
@@ -1716,6 +1775,7 @@ export async function buildEtfops(state, opts = {}) {
     long: longRowsOut(),
     backtest: backtestStats(),
     picks,
+    todaysBook,
     allRank: await etfAllRank().catch(() => []),
     watch: watchToday(),
     auction3: auctionToday(),

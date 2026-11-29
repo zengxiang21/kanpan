@@ -149,6 +149,30 @@ export default function EtfOpsPage({ onOpenStock }) {
       {/* ① 动量轮动（23只全天候 · 同集群去重 + 25%防打脸提示 + 刚转强雷达 + 具体买点） */}
       {tab === 'rotation' && (
         <>
+          {d?.todaysBook?.rows?.length > 0 && (
+            <div className="panel" style={{ marginBottom: 10, borderColor: 'var(--up)' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', marginBottom: 6 }}>
+                <h3 style={{ margin: 0 }}>📋 今日作战清单<span className="page-tag">去重合并 · 同赛道只取一只 · 最多 6 只</span></h3>
+                <span className="flex-sp" />
+                <span className="muted" style={{ fontSize: 11 }}>买不过来时只看这一张卡</span>
+              </div>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(230px, 1fr))', gap: 6 }}>
+                {d.todaysBook.rows.map((b) => (
+                  <div key={b.code} className="v2-pick-card" style={{ padding: '7px 9px' }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap' }}>
+                      <span className="lb lb-high">{b.role}</span>
+                      <span className="name-link bold" onClick={() => onOpenStock?.(b.code, b.name)}>{b.name}</span>
+                      {b.reboundQ && <span className="lb lb-warn" title="动量转负但 V 型重启豁免入池">⟳</span>}
+                      <span className="flex-sp" />
+                      <b>{b.price ?? '—'}</b>
+                    </div>
+                    {b.hint && <div style={{ fontSize: 11, marginTop: 2 }}>{b.hint}</div>}
+                  </div>
+                ))}
+              </div>
+              <div className="muted" style={{ fontSize: 10.5, marginTop: 5 }}>{d.todaysBook.note}</div>
+            </div>
+          )}
           <div className="panel" style={{ marginBottom: 10, borderColor: rot?.mode === 'rotate' ? 'var(--up)' : '#f0883e' }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', marginBottom: 6 }}>
               <span className={`lb ${modeBadge.cls}`}>{modeBadge.txt}</span>
@@ -248,11 +272,13 @@ export default function EtfOpsPage({ onOpenStock }) {
                         {r.ma20Dist >= 0 ? '+' : ''}{r.ma20Dist}%
                       </td>
                       <td>
-                        {r.qualified
-                          ? <span className="lb lb-green">✓ 达标</span>
-                          : (r.aboveMa20 && !r.premWarn && (r.ret5 ?? 0) >= 4)
-                            ? <span className="lb lb-warn">⚡ 刚转强</span>
-                            : <span className="muted" style={{ fontSize: 11 }}>✗ {r.blockReason}</span>}
+                        {r.qualified && r.reboundQ
+                          ? <span className="lb lb-warn">⟳ V型重启</span>
+                          : r.qualified
+                            ? <span className="lb lb-green">✓ 达标</span>
+                            : (r.aboveMa20 && !r.premWarn && (r.ret5 ?? 0) >= 4)
+                              ? <span className="lb lb-warn">⚡ 刚转强</span>
+                              : <span className="muted" style={{ fontSize: 11 }}>✗ {r.blockReason}</span>}
                       </td>
                     </tr>
                   ))}
