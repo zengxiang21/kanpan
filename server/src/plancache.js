@@ -86,17 +86,21 @@ export async function buildPlansWithTimeout(codes, state) {
   const hit = manualCache.get(key);
   if (hit && Date.now() - hit.at < 60_000) return hit.plans;
   if (manualBusy.has(key)) return manualBusy.get(key);
+  let timer;
   const p = Promise.race([
     buildPlans(codes, state).then((plans) => {
-      manualCache.set(key, { at: Date.now(), plans });
-      if (manualCache.size > 40) {
-        const oldest = [...manualCache.entries()].sort((a, b) => a[1].at - b[1].at)[0];
-        if (oldest) manualCache.delete(oldest[0]);
+      // 空结果不进缓存（周一 9:25-9:26 行情未就绪时会算出 []，缓存住会把空卡钉住 60s）
+      if (Array.isArray(plans) && plans.length) {
+        manualCache.set(key, { at: Date.now(), plans });
+        if (manualCache.size > 40) {
+          const oldest = [...manualCache.entries()].sort((a, b) => a[1].at - b[1].at)[0];
+          if (oldest) manualCache.delete(oldest[0]);
+        }
       }
       return plans;
     }),
-    new Promise((res) => setTimeout(() => res([]), 15_000)),
-  ]).finally(() => manualBusy.delete(key));
+    new Promise((res) => { timer = setTimeout(() => res([]), 15_000); }),
+  ]).finally(() => { clearTimeout(timer); manualBusy.delete(key); });
   manualBusy.set(key, p);
   return p;
 }

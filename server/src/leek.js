@@ -91,11 +91,11 @@ const TIER = (s) => (s >= 75 ? '高危' : s >= 60 ? '偏高' : s >= 45 ? '中等
  */
 export async function buildLeekIndex(state, opts = {}) {
   // 2026-11-29 性能修复：慢源是 buildMarginHeavy（两融 Top500 明细，T+1 日频数据），
-  // 冷调 ~3s 且每次进页面都现拉。加 120s TTL + in-flight 合并（TEST 注入路径不走缓存）。
-  if (!opts.marginRows) {
-    if (leekCache.data && Date.now() - leekCache.at < 120_000) return leekCache.data;
-    if (leekBusy) return leekBusy;
-  }
+  // 冷调 ~3s 且每次进页面都现拉。加 120s TTL + in-flight 合并。
+  // TEST 注入路径（marginRows，仅 test-leek.mjs 使用）绕过缓存与 in-flight，互不污染。
+  if (opts.marginRows) return _buildLeekIndex(state, opts);
+  if (leekCache.data && Date.now() - leekCache.at < 120_000) return leekCache.data;
+  if (leekBusy) return leekBusy;
   return (leekBusy = _buildLeekIndex(state, opts)).finally(() => { leekBusy = null; });
 }
 

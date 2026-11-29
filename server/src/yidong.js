@@ -100,15 +100,9 @@ const benchState = {
 
 // 2026-11-29 性能修复：buildYidong 全市场扫描时每票都会调 shDay/addDays，
 // 原实现每次走 Intl ICU（toLocaleDateString+timeZone），单次 ~100µs+，全市场每 10s 一轮 = 常驻 40%+ CPU。
-// shDay 按秒记忆化；addDays 改 UTC 纯算术（同口径 YYYYMMDD 输出，无时区歧义）。
-let _shDayCache = { at: 0, v: '' };
-const shDay = () => {
-  const now = Date.now();
-  if (now - _shDayCache.at >= 60_000) {
-    _shDayCache = { at: now, v: new Date().toLocaleDateString('sv-SE', { timeZone: 'Asia/Shanghai' }).replace(/-/g, '') };
-  }
-  return _shDayCache.v;
-};
+// shDay 改 UTC+8 纯算术（北京无夏令时，恒为 UTC+8；零 ICU 开销且跨午夜零延迟，记忆化方案在
+// 午夜后 60s 内会返回昨日日期，废弃）；addDays 同口径 UTC 算术（YYYYMMDD 输出，无时区歧义）。
+const shDay = () => new Date(Date.now() + 8 * 3600_000).toISOString().slice(0, 10).replace(/-/g, '');
 const normYmd = (d) => String(d || '').slice(0, 10).replace(/-/g, '');
 
 const addDays = (ymd, n) => {
