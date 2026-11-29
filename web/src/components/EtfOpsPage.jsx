@@ -69,7 +69,7 @@ export default function EtfOpsPage({ onOpenStock }) {
     setTranches(n);
     try { localStorage.setItem('kanpan_cs_tranches', String(n)); } catch { /* ignore */ }
   };
-  const [dipMode, setDipMode] = useState('ma10'); // ma10=原缩量回踩MA10 | rsi2=强趋势RSI(2)低吸
+  const [dipMode, setDipMode] = useState('rsi2'); // rsi2=强趋势RSI(2)低吸(默认正期望) | ma10=原缩量回踩MA10
   const [longSub, setLongSub] = useState('dip'); // dip=长线抄底 | temp=温度计 | plan=行业方案
   const [allQ, setAllQ] = useState('');
   const [allSort, setAllSort] = useState('pctDown');
@@ -146,18 +146,33 @@ export default function EtfOpsPage({ onOpenStock }) {
         ))}
       </div>
 
-      {/* ① 原主战区：23 只核心轮动（保留原逻辑 + 优化前复权/拥挤度刹车/分时VWAP执行价） */}
+      {/* ① 动量轮动（23只全天候 · 同集群去重 + 25%防打脸提示 + 刚转强雷达 + 具体买点） */}
       {tab === 'rotation' && (
         <>
           <div className="panel" style={{ marginBottom: 10, borderColor: rot?.mode === 'rotate' ? 'var(--up)' : '#f0883e' }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', marginBottom: 8 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', marginBottom: 6 }}>
               <span className={`lb ${modeBadge.cls}`}>{modeBadge.txt}</span>
               <b style={{ fontSize: 14 }}>{rot?.headline || '正在计算核心 ETF 动量轮动…'}</b>
               <span className="flex-sp" />
               <span className="muted" style={{ fontSize: 11 }}>
-                达标权益 {rot?.qualifiedCount ?? 0} 只 · 避险达标 {rot?.havenCount ?? 0} 只
+                达标权益 {rot?.qualifiedCount ?? 0} 只 · 避险 {rot?.havenCount ?? 0} 只
               </span>
             </div>
+            {rot?.bufferNote && (
+              <div style={{ fontSize: 12, padding: '5px 9px', marginBottom: 8, borderRadius: 6, background: 'rgba(128,128,128,.08)' }}>
+                <b>今日指令：</b>{rot.bufferNote}
+              </div>
+            )}
+            {rot?.reboundWatch?.length > 0 && (
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', marginBottom: 8, fontSize: 11.5 }}>
+                <span className="lb lb-warn">⚡ 刚转强观察（站MA20且5日≥4%，20日斜率待翻正）</span>
+                {rot.reboundWatch.map((w) => (
+                  <span key={w.code} className="v2-pill" style={{ cursor: 'pointer' }} onClick={() => onOpenStock?.(w.code, w.name)}>
+                    <b>{w.name}</b> <span className="up">5日+{w.ret5}%</span>
+                  </span>
+                ))}
+              </div>
+            )}
 
             {rot?.targets?.length > 0 ? (
               <div className="v2-pick-grid">
@@ -168,33 +183,30 @@ export default function EtfOpsPage({ onOpenStock }) {
                       <span className="name-link bold" onClick={() => onOpenStock?.(t.code, t.name)}>{t.name}</span>
                       <small className="muted">{t.code}</small>
                       <TBadge k={t.kind} />
-                      <span className="muted" style={{ fontSize: 11 }}>{t.sleeve}</span>
+                      <span className="muted" style={{ fontSize: 11 }}>{t.cluster || t.sleeve}</span>
                       <span className="flex-sp" />
-                      <b className="up" style={{ fontSize: 13 }}>动量分 {t.momScore}</b>
+                      <b className="up" style={{ fontSize: 13 }}>动量 {t.momScore}</b>
                     </div>
                     <div className="v2-pick-meta">
                       <span>现价 <b>{t.price}</b>（<b className={(t.pct ?? 0) >= 0 ? 'up' : 'down'}>{t.pct != null ? `${t.pct >= 0 ? '+' : ''}${t.pct}%` : '—'}</b>）</span>
                       <span>20日 <b className={(t.ret20 ?? 0) >= 0 ? 'up' : 'down'}>{t.ret20 != null ? `${t.ret20 >= 0 ? '+' : ''}${t.ret20}%` : '—'}</b></span>
-                      <span>R² <b>{t.r2 ?? '—'}</b></span>
                       <span>距MA20 <b className="up">+{t.ma20Dist}%</b></span>
-                      {t.crowdPct != null && <span className={t.crowdPct > 90 ? 'down' : 'muted'}>拥挤 {t.crowdPct}%</span>}
-                      {t.qdiiPrem != null && <span className={t.qdiiPrem > 2 ? 'down' : 'muted'}>溢价 {t.qdiiPrem}%</span>}
+                      <span>盘中 <SigBadge s={t.signal} /></span>
                     </div>
-                    <div className="muted" style={{ fontSize: 11 }}>
-                      盘中 <SigBadge s={t.signal} /> · 低吸 <b className="up">{t.pbBuy ?? '—'}</b> · 不追 <b className="down">{t.chaseMax ?? '—'}</b>
-                      {' · '}{t.sr?.support ? `支撑 ${t.sr.support.name} ${t.sr.support.price}（破MA20 ${t.ma20} 轮出）` : `站稳 MA20(${t.ma20})`}
+                    <div style={{ fontSize: 11.5, marginTop: 2 }}>
+                      {t.execHint || `低吸 ≤${t.pbBuy ?? '—'} · 不追 ${t.chaseMax ?? '—'} · 破 MA20(${t.ma20}) 轮出`}
                     </div>
                   </div>
                 ))}
               </div>
             ) : (
-              <div className="empty">当前所有权益及避险资产均未站稳 MA20，建议空仓或货币基金防守（绝不硬买破位品种）</div>
+              <div className="empty">当前所有权益及避险资产均未站稳 MA20，建议空仓或货币基金防守</div>
             )}
           </div>
 
           <div className="panel" style={{ marginBottom: 10 }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', marginBottom: 8 }}>
-              <h3 style={{ margin: 0 }}>📊 核心轮动排位表<span className="page-tag">前复权 20日加权斜率×R² · 破MA20/溢价&gt;3%/拥挤&gt;90%自动过滤</span></h3>
+              <h3 style={{ margin: 0 }}>📊 23 只轮动排位<span className="page-tag">前复权 20日斜率×R² · 主/辅仓跨集群去重 · 破MA20/溢价&gt;3%/拥挤&gt;90%过滤</span></h3>
               <span className="flex-sp" />
               <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
                 {SLEEVES.map((s) => (
@@ -205,7 +217,7 @@ export default function EtfOpsPage({ onOpenStock }) {
             <div className="usd-table-wrap">
               <table className="tbl compact">
                 <thead>
-                  <tr><th>#</th><th>ETF</th><th>类别</th><th>现价/涨幅</th><th>动量分(斜率×R²)</th><th>20日 / 5日</th><th>距MA20</th><th>拥挤度</th><th>支撑/压力</th><th>状态</th></tr>
+                  <tr><th>#</th><th>ETF</th><th>现价 / 涨跌</th><th>动量分 (R²)</th><th>20日 / 5日</th><th>距MA20</th><th>状态</th></tr>
                 </thead>
                 <tbody>
                   {rotRows.map((r, idx) => (
@@ -214,9 +226,9 @@ export default function EtfOpsPage({ onOpenStock }) {
                       <td className="name">
                         <span className="name-link" onClick={() => onOpenStock?.(r.code, r.name)}><b>{r.name}</b></span>
                         <small> {r.code}</small> <TBadge k={r.kind} />
+                        <span className="muted" style={{ marginLeft: 4, fontSize: 10.5 }}>{r.cluster}</span>
                         {r.qdiiPrem != null && <em className={`yd-badge ${r.qdiiPrem > 3 ? 'yd-severe' : 'yd-info'}`} style={{ marginLeft: 3, fontSize: 10 }}>溢{r.qdiiPrem}%</em>}
                       </td>
-                      <td className="muted" style={{ fontSize: 11 }}>{r.sleeve}</td>
                       <td>
                         <b>{r.price}</b>{' '}
                         <span className={(r.pct ?? 0) >= 0 ? 'up' : 'down'} style={{ fontSize: 11 }}>
@@ -225,7 +237,7 @@ export default function EtfOpsPage({ onOpenStock }) {
                       </td>
                       <td className={r.momScore > 0 ? 'up bold' : 'down'}>
                         {r.momScore > -900 ? r.momScore : '—'}
-                        <small className="muted"> (R² {r.r2 ?? '—'})</small>
+                        <small className="muted"> ({r.r2 ?? '—'})</small>
                       </td>
                       <td style={{ fontSize: 11 }}>
                         <span className={(r.ret20 ?? 0) >= 0 ? 'up' : 'down'}>{r.ret20 != null ? `${r.ret20 >= 0 ? '+' : ''}${r.ret20}%` : '—'}</span>
@@ -235,18 +247,16 @@ export default function EtfOpsPage({ onOpenStock }) {
                       <td className={r.aboveMa20 ? 'up' : 'down'} style={{ fontSize: 11 }}>
                         {r.ma20Dist >= 0 ? '+' : ''}{r.ma20Dist}%
                       </td>
-                      <td className={(r.crowdPct ?? 0) > 90 ? 'down bold' : 'muted'} style={{ fontSize: 11 }}>
-                        {r.crowdPct != null ? `${r.crowdPct}%` : '—'}
-                      </td>
-                      <td><SrMini sr={r.sr} /></td>
                       <td>
                         {r.qualified
                           ? <span className="lb lb-green">✓ 达标</span>
-                          : <span className="muted" style={{ fontSize: 11 }}>✗ {r.blockReason}</span>}
+                          : (r.aboveMa20 && !r.premWarn && (r.ret5 ?? 0) >= 4)
+                            ? <span className="lb lb-warn">⚡ 刚转强</span>
+                            : <span className="muted" style={{ fontSize: 11 }}>✗ {r.blockReason}</span>}
                       </td>
                     </tr>
                   ))}
-                  {rotRows.length === 0 && <tr><td colSpan={10} className="empty">加载轮动数据中…</td></tr>}
+                  {rotRows.length === 0 && <tr><td colSpan={7} className="empty">加载轮动数据中…</td></tr>}
                 </tbody>
               </table>
             </div>
@@ -511,64 +521,72 @@ export default function EtfOpsPage({ onOpenStock }) {
         );
       })()}
 
-      {/* ③ 原低吸与长线估值（保留原缩量回踩 MA10 + 可一键切看强趋势 RSI(2) 低吸 + 原长线三子视图） */}
+      {/* ③ 低吸与长线（默认正期望 RSI2 短线低吸 + 250日年线/企稳防飞刀的长线抄底） */}
       {tab === 'dip_long' && (
         <>
           <div className="panel" style={{ marginBottom: 10 }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', marginBottom: 8 }}>
               <h3 style={{ margin: 0 }}>
-                {dipMode === 'ma10' ? '📥 强势缩量回踩低吸' : '📥 强趋势 RSI(2) 短线低吸'}
+                {dipMode === 'rsi2' ? '📥 强趋势 RSI(2) 短线低吸' : '📥 缩量回踩 MA10（旧版参考）'}
                 <span className="page-tag">
-                  {dipMode === 'ma10'
-                    ? '5日动量>0 · 回调2~8% · 站稳MA10 · 缩量（优先选站稳MA60标的）'
-                    : '站稳MA60且MA20>MA60 · RSI(2)≤15 急跌反抽（5年正期望 · 破5日低止损）'}
+                  {dipMode === 'rsi2'
+                    ? '站稳MA60且MA20>MA60 · RSI(2)急跌反抽（5年正期望 · 仅≤10%小仓）'
+                    : '5日动量>0 · 回调2~8% · 站稳MA10（破MA60易接飞刀，仅作参考）'}
                 </span>
               </h3>
               <span className="flex-sp" />
-              <button className={`mini ${dipMode === 'ma10' ? 'active-mini' : ''}`} onClick={() => setDipMode('ma10')}>缩量回踩MA10 ({dipRows.length})</button>
               <button className={`mini ${dipMode === 'rsi2' ? 'active-mini' : ''}`} onClick={() => setDipMode('rsi2')}>强趋势RSI2 ({dipRsi2Rows.length})</button>
+              <button className={`mini ${dipMode === 'ma10' ? 'active-mini' : ''}`} onClick={() => setDipMode('ma10')}>回踩MA10 ({dipRows.length})</button>
             </div>
-            {dipMode === 'ma10' ? (
+            {dipMode === 'rsi2' ? (
               <table className="tbl compact">
                 <thead>
-                  <tr><th>ETF</th><th>低吸分</th><th>分时信号</th><th>5日/回踩</th><th>MA10/量比</th><th>MA60趋势</th><th>支撑/压力</th><th>现价</th></tr>
-                </thead>
-                <tbody>
-                  {dipRows.map((r) => (
-                    <tr key={r.code}>
-                      <td className="name"><span className="name-link" onClick={() => onOpenStock?.(r.code, r.name)}><b>{r.name}</b></span><small> {r.code}</small></td>
-                      <td className="bold" style={{ color: r.dipScore >= 70 ? 'var(--up)' : '#f0883e' }}>{r.dipScore}</td>
-                      <td><SigBadge s={r.signal} /></td>
-                      <td style={{ fontSize: 11 }}><span className="up">+{r.mom5}%</span> / <span className="down">-{r.pullback}%</span></td>
-                      <td style={{ fontSize: 11 }}><span className={r.ma10Dist >= 0 ? 'up' : 'down'}>{r.ma10Dist >= 0 ? '+' : ''}{r.ma10Dist}%</span> · <span className="muted">{r.volRatio}×</span></td>
-                      <td style={{ fontSize: 11 }}>
-                        {r.aboveMa60 === true ? <span className="up">✓ 站MA60</span> : r.aboveMa60 === false ? <span className="down">⚠ 破MA60</span> : '—'}
-                      </td>
-                      <td><SrMini sr={r.sr} alert={r.srAlert} /></td>
-                      <td className="bold">{r.price ?? '—'}</td>
-                    </tr>
-                  ))}
-                  {dipRows.length === 0 && <tr><td colSpan={8} className="empty">当前无符合强势缩量回踩 MA10 条件的 ETF（弱势盘面空仓等待更安全）</td></tr>}
-                </tbody>
-              </table>
-            ) : (
-              <table className="tbl compact">
-                <thead>
-                  <tr><th>ETF</th><th>低吸分</th><th>RSI(2)</th><th>3日 / 5日</th><th>距MA60</th><th>硬止损(5日低)</th><th>现价</th></tr>
+                  <tr><th>ETF</th><th>现价 / 涨跌</th><th>RSI(2) / 3日</th><th>盘中信号</th><th>今日具体买法与止损</th></tr>
                 </thead>
                 <tbody>
                   {dipRsi2Rows.map((r) => (
                     <tr key={r.code}>
                       <td className="name"><span className="name-link" onClick={() => onOpenStock?.(r.code, r.name)}><b>{r.name}</b></span><small> {r.code}</small></td>
-                      <td className="bold" style={{ color: r.dipScore >= 75 ? 'var(--up)' : '#f0883e' }}>{r.dipScore}</td>
-                      <td className="up bold">{r.rsi2}</td>
-                      <td style={{ fontSize: 11 }}><span className="down">{r.ret3}%</span> / <span className={(r.mom5 ?? 0) >= 0 ? 'up' : 'down'}>{r.mom5}%</span></td>
-                      <td className="up" style={{ fontSize: 11 }}>+{r.ma60Dist}%</td>
-                      <td className="down" style={{ fontSize: 11 }}>{r.stop5d}</td>
-                      <td className="bold">{r.price ?? '—'}</td>
+                      <td>
+                        <b>{r.price ?? '—'}</b>{' '}
+                        <span className={(r.pct ?? 0) >= 0 ? 'up' : 'down'} style={{ fontSize: 11 }}>
+                          {r.pct != null ? `${r.pct >= 0 ? '+' : ''}${r.pct}%` : '—'}
+                        </span>
+                      </td>
+                      <td style={{ fontSize: 11.5 }}><b className="up">{r.rsi2}</b> / <span className="down">{r.ret3}%</span></td>
+                      <td><SigBadge s={r.signal} /></td>
+                      <td style={{ fontSize: 11.5, whiteSpace: 'normal' }}>{r.execHint || `≤10%小仓 · 破5日低 ${r.stop5d} 止损`}</td>
                     </tr>
                   ))}
-                  {dipRsi2Rows.length === 0 && <tr><td colSpan={7} className="empty">当前无符合「站稳MA60+MA20&gt;MA60 且 RSI(2)超卖」的 ETF</td></tr>}
+                  {dipRsi2Rows.length === 0 && (
+                    <tr><td colSpan={5} className="empty">当前无符合「多头趋势(MA20&gt;MA60) + RSI(2)急跌超卖」的 ETF（宁可空手，绝不接下跌趋势飞刀）</td></tr>
+                  )}
+                </tbody>
+              </table>
+            ) : (
+              <table className="tbl compact">
+                <thead>
+                  <tr><th>ETF</th><th>现价 / 5日</th><th>回踩 / 量比</th><th>MA60趋势</th><th>今日建议</th></tr>
+                </thead>
+                <tbody>
+                  {dipRows.map((r) => (
+                    <tr key={r.code}>
+                      <td className="name">
+                        <span className="name-link" onClick={() => onOpenStock?.(r.code, r.name)}><b>{r.name}</b></span>
+                        <small> {r.code}</small>
+                        {r.premWarn && <em className="yd-badge yd-severe" style={{ marginLeft: 4, fontSize: 10 }}>溢{r.qdiiPrem}%</em>}
+                      </td>
+                      <td><b>{r.price ?? '—'}</b> <span className="up" style={{ fontSize: 11 }}>+{r.mom5}%</span></td>
+                      <td style={{ fontSize: 11 }}><span className="down">-{r.pullback}%</span> · <span className="muted">{r.volRatio}×</span></td>
+                      <td style={{ fontSize: 11 }}>
+                        {r.aboveMa60 === true ? <span className="up">✓ 站MA60</span> : r.aboveMa60 === false ? <span className="down">⚠ 破MA60</span> : '—'}
+                      </td>
+                      <td style={{ fontSize: 11.5, whiteSpace: 'normal' }} className={r.premWarn || r.aboveMa60 === false ? 'down' : ''}>
+                        {r.execHint || '轻仓低吸'}
+                      </td>
+                    </tr>
+                  ))}
+                  {dipRows.length === 0 && <tr><td colSpan={5} className="empty">当前无符合缩量回踩 MA10 条件的 ETF</td></tr>}
                 </tbody>
               </table>
             )}
@@ -581,23 +599,33 @@ export default function EtfOpsPage({ onOpenStock }) {
           </div>
           {longSub === 'dip' && (
             <div className="panel">
-              <h3>长线抄底<span className="page-tag">技术超跌 + 估值低位双确认</span></h3>
+              <h3>长线抄底<span className="page-tag">250日年线 + 蛋卷估值双确认 + 右侧企稳防接飞刀（已自动屏蔽高溢价 QDII）</span></h3>
               <table className="tbl compact">
-                <thead><tr><th>ETF</th><th>低估分</th><th>确认</th><th>60日回撤</th><th>RSI</th><th>估值</th><th>建议</th><th>现价</th></tr></thead>
+                <thead><tr><th>ETF</th><th>低估分 / 确认</th><th>现价 / 距年线</th><th>企稳状态</th><th>估值</th><th>具体慢建方案</th></tr></thead>
                 <tbody>
                   {longRows.map((r) => (
-                    <tr key={r.code}>
-                      <td className="name"><span className="name-link" onClick={() => onOpenStock?.(r.code, r.name)}>{r.name}</span><small> {r.code}</small></td>
-                      <td className="bold" style={{ color: r.score >= 70 ? 'var(--up)' : '#f0883e' }}>{r.score}</td>
-                      <td>{r.doubleOk ? <em className="yd-badge yd-severe">双确认</em> : <em className="yd-badge yd-info">技术面</em>}</td>
-                      <td className="down">{r.drawdown}%</td>
-                      <td className={r.rsi14 < 35 ? 'up bold' : 'muted'}>{r.rsi14}</td>
+                    <tr key={r.code} className={r.doubleOk && r.stabilized ? 'row-up' : ''}>
+                      <td className="name"><span className="name-link" onClick={() => onOpenStock?.(r.code, r.name)}><b>{r.name}</b></span><small> {r.code}</small></td>
+                      <td>
+                        <b style={{ color: r.score >= 70 ? 'var(--up)' : '#f0883e' }}>{r.score}</b>{' '}
+                        {r.doubleOk ? <em className="yd-badge yd-severe">双确认</em> : <em className="yd-badge yd-info">技术</em>}
+                      </td>
+                      <td>
+                        <b>{r.price}</b>
+                        <div style={{ fontSize: 10.5 }} className={(r.ma250Dev ?? 0) <= -10 ? 'up' : 'muted'}>
+                          年线 {r.ma250Dev != null ? `${r.ma250Dev >= 0 ? '+' : ''}${r.ma250Dev}%` : `回撤${r.drawdown}%`}
+                        </div>
+                      </td>
+                      <td style={{ fontSize: 11.5 }}>
+                        {r.stabilized
+                          ? <span className="lb lb-green">✓ 初企稳</span>
+                          : <span className="muted">⏳ 仍在阴跌</span>}
+                      </td>
                       <td style={{ fontSize: 11 }}>{r.dj ? `${r.dj.eva || '—'} · PE ${r.dj.pePct != null ? (r.dj.pePct * 100).toFixed(0) + '%' : '—'}` : '—'}</td>
-                      <td style={{ fontSize: 11, color: r.suggestion ? 'var(--up)' : 'var(--muted)' }}>{r.suggestion || '—'}</td>
-                      <td className="bold">{r.price ?? '—'}</td>
+                      <td style={{ fontSize: 11.5, whiteSpace: 'normal', maxWidth: 320, lineHeight: 1.4 }}>{r.plan || r.suggestion || '—'}</td>
                     </tr>
                   ))}
-                  {longRows.length === 0 && <tr><td colSpan={8} className="empty">当前无达到低估门槛的 ETF</td></tr>}
+                  {longRows.length === 0 && <tr><td colSpan={6} className="empty">当前无达到低估门槛且无高溢价的 ETF</td></tr>}
                 </tbody>
               </table>
             </div>

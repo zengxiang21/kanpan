@@ -209,7 +209,7 @@ export async function etfDailyQfq(code, n = 130) {
   if (c && Date.now() - c.at < 30 * 60_000 && c.bars.length >= Math.min(n, 240)) {
     return c.bars.slice(-n);
   }
-  const fetchN = Math.max(n, 130);
+  const fetchN = Math.max(n, 260);
   if (Date.now() >= qfqBrokenUntil) {
     try {
       const url = `https://push2his.eastmoney.com/api/qt/stock/kline/get?secid=${secidOf(code)}&klt=101&fqt=1&beg=0&end=20500101`
@@ -305,31 +305,32 @@ const CORE_ROTATION_POOL = [
 const CORE_ROT_CODES = new Set(CORE_ROTATION_POOL.map((x) => x.code));
 const ROT_STATE_FILE = path.join(ARCHIVE_DIR, 'rotation-state.json');
 
-// 3) 22 只行业全景观察池（仅作热点雷达参考，不干扰核心 4 池换仓）
+// 3) 23 只行业全景动量轮动池（带 cluster 细分集群，主/辅仓强制不同集群防重复押注）
+const ROT23_STATE_FILE = path.join(ARCHIVE_DIR, 'rot23-state.json');
 const ROTATION_POOL = [
-  { code: '159915', name: '创业板ETF', sleeve: 'A股进攻', kind: 'T+1' },
-  { code: '588000', name: '科创50ETF', sleeve: 'A股进攻', kind: 'T+1' },
-  { code: '588200', name: '科创芯片ETF', sleeve: 'A股进攻', kind: 'T+1' },
-  { code: '512480', name: '半导体ETF', sleeve: 'A股进攻', kind: 'T+1' },
-  { code: '159998', name: '计算机ETF', sleeve: 'A股进攻', kind: 'T+1' },
-  { code: '515050', name: '5G通信ETF', sleeve: 'A股进攻', kind: 'T+1' },
-  { code: '512660', name: '军工ETF', sleeve: 'A股进攻', kind: 'T+1' },
-  { code: '512010', name: '医药ETF', sleeve: 'A股进攻', kind: 'T+1' },
-  { code: '515030', name: '新能源车ETF', sleeve: 'A股进攻', kind: 'T+1' },
-  { code: '512880', name: '证券ETF', sleeve: 'A股进攻', kind: 'T+1' },
-  { code: '510300', name: '沪深300ETF', sleeve: 'A股价值', kind: 'T+1' },
-  { code: '510500', name: '中证500ETF', sleeve: 'A股价值', kind: 'T+1' },
-  { code: '512890', name: '红利低波ETF', sleeve: 'A股价值', kind: 'T+1' },
-  { code: '510880', name: '红利ETF', sleeve: 'A股价值', kind: 'T+1' },
-  { code: '512800', name: '银行ETF', sleeve: 'A股价值', kind: 'T+1' },
-  { code: '515220', name: '煤炭ETF', sleeve: 'A股价值', kind: 'T+1' },
-  { code: '159928', name: '消费ETF', sleeve: 'A股价值', kind: 'T+1' },
-  { code: '513100', name: '纳指ETF', sleeve: '跨境T+0', kind: 'T+0' },
-  { code: '513500', name: '标普500ETF', sleeve: '跨境T+0', kind: 'T+0' },
-  { code: '513130', name: '恒生科技ETF', sleeve: '跨境T+0', kind: 'T+0' },
-  { code: '513050', name: '中概互联ETF', sleeve: '跨境T+0', kind: 'T+0' },
-  { code: '518880', name: '黄金ETF', sleeve: '避险T+0', kind: 'T+0', safeHaven: true },
-  { code: '511260', name: '十年国债ETF', sleeve: '避险T+0', kind: 'T+0', safeHaven: true },
+  { code: '159915', name: '创业板ETF', sleeve: 'A股进攻', cluster: 'A股成长宽基', kind: 'T+1' },
+  { code: '588000', name: '科创50ETF', sleeve: 'A股进攻', cluster: '芯片科技', kind: 'T+1' },
+  { code: '588200', name: '科创芯片ETF', sleeve: 'A股进攻', cluster: '芯片科技', kind: 'T+1' },
+  { code: '512480', name: '半导体ETF', sleeve: 'A股进攻', cluster: '芯片科技', kind: 'T+1' },
+  { code: '159998', name: '计算机ETF', sleeve: 'A股进攻', cluster: '软件AI', kind: 'T+1' },
+  { code: '515050', name: '5G通信ETF', sleeve: 'A股进攻', cluster: '通信算力', kind: 'T+1' },
+  { code: '512660', name: '军工ETF', sleeve: 'A股进攻', cluster: '军工', kind: 'T+1' },
+  { code: '512010', name: '医药ETF', sleeve: 'A股进攻', cluster: '医药', kind: 'T+1' },
+  { code: '515030', name: '新能源车ETF', sleeve: 'A股进攻', cluster: '新能源', kind: 'T+1' },
+  { code: '512880', name: '证券ETF', sleeve: 'A股进攻', cluster: '非银金融', kind: 'T+1' },
+  { code: '510300', name: '沪深300ETF', sleeve: 'A股价值', cluster: 'A股蓝筹宽基', kind: 'T+1' },
+  { code: '510500', name: '中证500ETF', sleeve: 'A股价值', cluster: 'A股中盘宽基', kind: 'T+1' },
+  { code: '512890', name: '红利低波ETF', sleeve: 'A股价值', cluster: '红利价值', kind: 'T+1' },
+  { code: '510880', name: '红利ETF', sleeve: 'A股价值', cluster: '红利价值', kind: 'T+1' },
+  { code: '512800', name: '银行ETF', sleeve: 'A股价值', cluster: '红利价值', kind: 'T+1' },
+  { code: '515220', name: '煤炭ETF', sleeve: 'A股价值', cluster: '能源周期', kind: 'T+1' },
+  { code: '159928', name: '消费ETF', sleeve: 'A股价值', cluster: '消费', kind: 'T+1' },
+  { code: '513100', name: '纳指ETF', sleeve: '跨境T+0', cluster: '美股', kind: 'T+0' },
+  { code: '513500', name: '标普500ETF', sleeve: '跨境T+0', cluster: '美股', kind: 'T+0' },
+  { code: '513130', name: '恒生科技ETF', sleeve: '跨境T+0', cluster: '港股科技', kind: 'T+0' },
+  { code: '513050', name: '中概互联ETF', sleeve: '跨境T+0', cluster: '港股科技', kind: 'T+0' },
+  { code: '518880', name: '黄金ETF', sleeve: '避险T+0', cluster: '黄金', kind: 'T+0', safeHaven: true },
+  { code: '511260', name: '十年国债ETF', sleeve: '避险T+0', cluster: '国债', kind: 'T+0', safeHaven: true },
 ];
 
 // 线性回归：对数收盘价 N 日 OLS → 年化收益率 × R²（v4 核心4池默认 25 日等权，抗单日毛刺）
@@ -496,6 +497,7 @@ async function buildRotation(qdiiPrem = {}, envLevel = 'cool', day = shDay()) {
       name: item.name,
       role: item.role || null,
       sleeve: item.sleeve,
+      cluster: item.cluster || item.sleeve,
       kind: item.kind,
       safeHaven: !!item.safeHaven,
       qfq: !!lastBar.qfq,
@@ -525,7 +527,7 @@ async function buildRotation(qdiiPrem = {}, envLevel = 'cool', day = shDay()) {
   };
 
   // ════════════════════════════════════════════════════════════════
-  // 路子 1：原有 ETF 作战（23 只全天候斜率×R² 动量轮动 · 优化前复权+拥挤度+VWAP执行价）
+  // 路子 1：原有 ETF 作战（23 只全天候斜率×R² 动量轮动 · 优化同集群去重+刚转强雷达+25%缓冲+执行计划）
   // ════════════════════════════════════════════════════════════════
   const rows = ROTATION_POOL.map((it) => evalItem(it, 20, true)).filter(Boolean);
   rows.sort((a, b) => b.momScore - a.momScore);
@@ -533,13 +535,33 @@ async function buildRotation(qdiiPrem = {}, envLevel = 'cool', day = shDay()) {
   const havenQualified = rows.filter((r) => r.safeHaven && r.qualified);
   const defensiveMacro = envLevel === 'freeze' || (hs300Rsrs && hs300Rsrs.modZ <= -0.6);
 
+  // 同集群去重选 Top2（避免主仓科创芯片+辅仓半导体重复单押同一板块）
+  const pickDiversifiedTop = (list, limit = 2) => {
+    const out = [];
+    const seenCluster = new Set();
+    for (const r of list) {
+      if (out.length >= limit) break;
+      if (seenCluster.has(r.cluster)) continue;
+      seenCluster.add(r.cluster);
+      out.push(r);
+    }
+    return out;
+  };
+
+  // 刚转强观察池：站稳 MA20 + 5日涨幅 >= 4% + 非高溢价，但 20日斜率暂未翻正（解决 V 型急拉 OLS 滞后问题）
+  const reboundWatch = rows
+    .filter((r) => !r.safeHaven && !r.qualified && r.aboveMa20 && !r.premWarn && (r.ret5 ?? 0) >= 4)
+    .sort((a, b) => (b.ret5 ?? 0) - (a.ret5 ?? 0))
+    .slice(0, 3)
+    .map((r) => ({ code: r.code, name: r.name, cluster: r.cluster, pct: r.pct, ret5: r.ret5, ma20: r.ma20, price: r.price }));
+
   let mode = 'rotate';
   let headline = '';
   let targets = [];
   if (riskQualified.length > 0 && !defensiveMacro) {
-    targets = riskQualified.slice(0, 2);
+    targets = pickDiversifiedTop(riskQualified, 2);
     mode = 'rotate';
-    headline = `持有动量最强 Top${targets.length}：${targets.map((x) => `${x.name}（动量分 ${x.momScore}）`).join(' + ')}`;
+    headline = `持有动量最强 Top${targets.length}（跨集群分散）：${targets.map((x) => `${x.name}(${x.momScore})`).join(' + ')}`;
   } else if (riskQualified.length > 0 && defensiveMacro) {
     const bestRisk = riskQualified.find((r) => r.sleeve === '跨境T+0' || r.sleeve === 'A股价值') || riskQualified[0];
     const bestHaven = havenQualified[0];
@@ -549,12 +571,43 @@ async function buildRotation(qdiiPrem = {}, envLevel = 'cool', day = shDay()) {
   } else if (havenQualified.length > 0) {
     targets = havenQualified.slice(0, 2);
     mode = 'safe_haven';
-    headline = `权益全线破位 → 自动切换避险资产：${targets.map((x) => `${x.name}（20日 ${x.ret20 > 0 ? '+' : ''}${x.ret20}%）`).join(' / ')}`;
+    headline = `权益全线破位 → 自动切换避险：${targets.map((x) => `${x.name}（20日 ${x.ret20 > 0 ? '+' : ''}${x.ret20}%）`).join(' / ')}`;
   } else {
     targets = [];
     mode = 'cash';
     headline = '全池无标的站稳 MA20 → 空仓观望 / 货币基金防守';
   }
+
+  // 23池主仓换仓防打脸参考（25% 缓冲状态记录）
+  let rot23BufferNote = '';
+  try {
+    const prev23 = fs.existsSync(ROT23_STATE_FILE) ? JSON.parse(fs.readFileSync(ROT23_STATE_FILE, 'utf8')) : null;
+    const t0 = targets[0] || null;
+    if (!t0) {
+      rot23BufferNote = '全池不达标：空仓或货币基金观望，等待新主线站稳 MA20';
+    } else if (!prev23?.code) {
+      fs.mkdirSync(ARCHIVE_DIR, { recursive: true });
+      fs.writeFileSync(ROT23_STATE_FILE, JSON.stringify({ code: t0.code, name: t0.name, day }));
+      rot23BufferNote = `主仓目标 ${t0.name}（动量分 ${t0.momScore}），按分批节奏在回踩买点建仓，破 MA20 无条件轮出`;
+    } else if (prev23.code === t0.code) {
+      rot23BufferNote = `主仓继续持有 ${t0.name}（动量稳居第 1），未破 MA20(${t0.ma20}) 无需折腾`;
+    } else {
+      const oldRow = rows.find((x) => x.code === prev23.code);
+      if (!oldRow || !oldRow.qualified) {
+        fs.writeFileSync(ROT23_STATE_FILE, JSON.stringify({ code: t0.code, name: t0.name, day }));
+        rot23BufferNote = `⚡ 原主仓 ${prev23.name} 已破位/触发刹车 → 立即轮出并切入 ${t0.name}`;
+      } else {
+        const ratio = oldRow.momScore > 0 ? t0.momScore / oldRow.momScore : 99;
+        const gap = +((ratio - 1) * 100).toFixed(0);
+        if (ratio < 1.25) {
+          rot23BufferNote = `🛡 防打脸缓冲：新第1 ${t0.name} 仅领先原主仓 ${oldRow.name} +${gap}%（<25%），已有原仓可暂不动`;
+        } else {
+          fs.writeFileSync(ROT23_STATE_FILE, JSON.stringify({ code: t0.code, name: t0.name, day }));
+          rot23BufferNote = `🔄 触发换仓：${t0.name} 领先原主仓 ${oldRow.name} +${gap}%（≥25%），尾盘切换`;
+        }
+      }
+    }
+  } catch { /* ignore */ }
 
   // ════════════════════════════════════════════════════════════════
   // 路子 2：新增独立「核心-卫星长线组合」（11.3年 2015~2026 实测）
@@ -694,7 +747,14 @@ async function buildRotation(qdiiPrem = {}, envLevel = 'cool', day = shDay()) {
     r.pbBuy = r.vwap ? +(r.vwap * 0.997).toFixed(3) : (r.ma20 ?? null);
     r.chaseMax = r.vwap ? +(r.vwap * 1.015).toFixed(3) : (r.ma20 ? +(r.ma20 * 1.05).toFixed(3) : null);
   };
-  for (const r of targets) attachExec(r);
+  for (const r of targets) {
+    attachExec(r);
+    const b1 = r.pbBuy ?? r.price;
+    const nc = r.chaseMax ?? +(b1 * 1.015).toFixed(3);
+    r.execHint = (r.pct ?? 0) >= 2
+      ? `今日已涨 +${r.pct}% 勿追市价 · 回踩 ≤${b1} 分批低吸（超 ${nc} 不买）· 破 MA20(${r.ma20}) 轮出`
+      : `回踩 ≤${b1} 分批建仓（超 ${nc} 不追）· 趋势未破 MA20(${r.ma20}) 持有`;
+  }
   for (const r of coreBaseRows) attachExec(r);
   for (const r of coreRows) attachExec(r);
 
@@ -850,6 +910,8 @@ async function buildRotation(qdiiPrem = {}, envLevel = 'cool', day = shDay()) {
     rotation: {
       mode,
       headline,
+      bufferNote: rot23BufferNote,
+      reboundWatch,
       rsrs: hs300Rsrs,
       targets,
       rows,
@@ -860,8 +922,8 @@ async function buildRotation(qdiiPrem = {}, envLevel = 'cool', day = shDay()) {
   };
 }
 
-// ── 长线低估分（技术面 + 蛋卷估值面双确认）──
-function techScore(bars, dj) {
+// ── 长线低估分（技术面 + 250日年线 + 蛋卷估值双确认 + 企稳防接飞刀 + 溢价过滤）──
+function techScore(bars, dj, prem = null) {
   if (!bars || bars.length < 25) return null;
   const closes = bars.map((b) => b.close);
   const c = closes.at(-1);
@@ -870,8 +932,13 @@ function techScore(bars, dj) {
   const drawdown = +((1 - c / max60) * 100).toFixed(1);
   const pos = max60 > min60 ? +((c - min60) / (max60 - min60)).toFixed(2) : 0.5;
   const ma = (n) => closes.slice(-n).reduce((a, b) => a + b, 0) / Math.min(n, closes.length);
+  const ma5 = +ma(5).toFixed(3);
   const ma20 = +ma(20).toFixed(3), ma60 = bars.length >= 60 ? +ma(60).toFixed(3) : null;
+  const ma250 = bars.length >= 200 ? +ma(Math.min(250, bars.length)).toFixed(3) : null;
+  const ma250Dev = ma250 > 0 ? +(((c / ma250) - 1) * 100).toFixed(1) : null;
   const below = c < ma20 && (ma60 == null || c < ma60);
+  const low5 = Math.min(...closes.slice(-5));
+  const stabilized = c >= ma5 && c > low5 * 1.002;
   let g = 0, l = 0;
   for (let i = closes.length - 14; i < closes.length; i++) {
     if (i <= 0) continue;
@@ -881,25 +948,37 @@ function techScore(bars, dj) {
   const rsi = g + l > 0 ? Math.round((g / (g + l)) * 100) : 50;
   const amtAvg = bars.slice(-20).reduce((a, b) => a + b.volume * b.close, 0) / Math.min(20, bars.length);
   let s = 0;
-  s += drawdown >= 15 ? 30 + Math.min(25, (drawdown - 15) * 2.5) : drawdown >= 10 ? 12 : 0;
-  s += pos <= 0.25 ? 25 : pos <= 0.4 ? 14 : 0;
-  s += below ? 15 : pos < 0.5 ? 8 : 0;
-  s += rsi < 30 ? 22 : rsi < 40 ? 12 : rsi < 50 ? 5 : 0;
+  s += drawdown >= 15 ? 25 + Math.min(20, (drawdown - 15) * 2) : drawdown >= 10 ? 10 : 0;
+  if (ma250Dev != null) s += ma250Dev <= -15 ? 22 : ma250Dev <= -8 ? 14 : ma250Dev <= 0 ? 6 : -6;
+  s += pos <= 0.25 ? 20 : pos <= 0.4 ? 12 : 0;
+  s += rsi < 30 ? 18 : rsi < 40 ? 10 : rsi < 50 ? 4 : 0;
+  if (stabilized) s += 8; // 右侧初企稳加分，不再盲目奖励“越跌越买”
   let estLabel = '—', doubleOk = false, djInfo = null;
   if (dj) {
     const pct = Math.min(dj.pePct ?? 1, dj.pbPct ?? 1);
     djInfo = { index: dj.name, pePct: dj.pePct, pbPct: dj.pbPct, eva: dj.eva };
-    if (dj.eva === 'low') { s += 20; estLabel = '低估'; }
-    else if (dj.eva === 'mid') { s += 5; estLabel = '中位'; }
-    else { s -= 15; estLabel = '高估'; }
+    if (dj.eva === 'low') { s += 22; estLabel = '低估'; }
+    else if (dj.eva === 'mid') { s += 4; estLabel = '中位'; }
+    else { s -= 18; estLabel = '高估'; }
     if (pct < 0.3) s += 12;
     doubleOk = estLabel === '低估' || pct < 0.3;
   }
+  const premWarn = prem != null && prem > 3.0;
+  if (premWarn) s -= 25;
   const score = Math.max(0, Math.min(100, Math.round(s)));
-  const suggestion = amtAvg < 3e7 ? null
-    : score >= 70 && (doubleOk || !dj) ? '严重低估 · 可分批/定投'
-    : score >= 50 ? '偏低估 · 小仓分批' : null;
-  return { score, drawdown, pos, rsi14: rsi, ma20, ma60, below, estLabel, doubleOk, dj: djInfo, suggestion };
+  const suggestion = amtAvg < 3e7 || premWarn ? null
+    : score >= 70 && (doubleOk || !dj) ? (stabilized ? '🟢 双确认+初企稳 · 分批慢接1笔' : '🟡 低估但仍在阴跌 · 等站稳MA5或小笔慢投')
+    : score >= 50 ? (stabilized ? '🔵 偏低企稳 · 轻仓分批' : '⚪ 偏低未止跌 · 暂观望') : null;
+  const plan = premWarn
+    ? `🔴 溢价 ${prem}% > 3% 禁买，等溢价回落`
+    : stabilized
+      ? `已站回 MA5(${ma5}) 初企稳：可分 6~8 笔慢建，回踩 ≤${ma5} 接 1 笔，每再跌 5% 补 1 笔`
+      : `仍在 MA5(${ma5}) 下方阴跌：不急于接飞刀，等放量站回 MA5 或只做极小额定投`;
+  return {
+    score, drawdown, pos, rsi14: rsi, ma5, ma20, ma60, ma250, ma250Dev,
+    below, stabilized, estLabel, doubleOk, dj: djInfo,
+    qdiiPrem: prem, premWarn, suggestion, plan,
+  };
 }
 
 // ── 分时 VWAP 信号（买：低吸/突破；卖：高抛/跌破）──
@@ -1330,30 +1409,54 @@ export async function buildEtfops(state, opts = {}) {
     const dipRows = [];
     const rsiRows = [];
     for (let i = 0; i < codes.length; i++) {
+      const prem = qdiiPrem[codes[i]] ?? null;
+      const premWarn = prem != null && prem > 3.0;
       const d = dipScan(arr[i]);
-      if (d) dipRows.push({ code: codes[i], name: pool.get(codes[i]), ...d });
+      if (d) dipRows.push({ code: codes[i], name: pool.get(codes[i]), qdiiPrem: prem, premWarn, ...d });
       const r2 = dipRsi2Scan(arr[i]);
-      if (r2) rsiRows.push({ code: codes[i], name: pool.get(codes[i]), price: arr[i]?.at(-1)?.close ?? null, ...r2 });
+      if (r2 && !premWarn) rsiRows.push({ code: codes[i], name: pool.get(codes[i]), qdiiPrem: prem, price: arr[i]?.at(-1)?.close ?? null, ...r2 });
     }
     rsiRows.sort((a, b) => b.dipScore - a.dipScore);
-    dipRsi2.push(...rsiRows.slice(0, 6));
-    dipRows.sort((a, b) => b.dipScore - a.dipScore);
+    const topRsi = rsiRows.slice(0, 6);
+    // 原缩量回踩排序：优先把「非高溢价 + 站稳MA60」排在前面，破MA60沉底警示
+    dipRows.sort((a, b) => (a.premWarn ? 1 : 0) - (b.premWarn ? 1 : 0) || (b.aboveMa60 ? 1 : 0) - (a.aboveMa60 ? 1 : 0) || b.dipScore - a.dipScore);
     const top = dipRows.slice(0, 5);
-    const dq = await getQuotes(top.map((x) => x.code)).catch(() => []);
+    const allDipCodes = [...new Set([...top.map((x) => x.code), ...topRsi.map((x) => x.code)])];
+    const dq = await getQuotes(allDipCodes).catch(() => []);
     const qMap = new Map((dq || []).map((q) => [q.code, q]));
-    const tArr = await Promise.all(top.map((x) => trendsOne(x.code).catch(() => null)));
+    const tArr = await mapLimit(allDipCodes, 4, (c) => trendsOne(c).catch(() => null));
+    const tMap = new Map(allDipCodes.map((c, idx) => [c, tArr[idx]]));
+    for (const x of topRsi) {
+      const q = qMap.get(x.code) || {};
+      if (q.price > 0) x.price = q.price;
+      x.pct = q.pct ?? null;
+      const tm = tMap.get(x.code);
+      const vs = tm && tm.length ? vwapSignal(tm) : { signal: '观望', vwap: null, dev: null, note: '' };
+      x.signal = vs.signal;
+      x.vwap = vs.vwap;
+      x.pbBuy = x.vwap ? +(x.vwap * 0.997).toFixed(3) : x.price;
+      x.chaseMax = x.vwap ? +(x.vwap * 1.015).toFixed(3) : (x.price ? +(x.price * 1.015).toFixed(3) : null);
+      x.execHint = `≤10%小仓 · 回踩 ≤${x.pbBuy} 试接 1 笔（超 ${x.chaseMax} 不追）· 破5日低 ${x.stop5d} 硬止损`;
+    }
+    dipRsi2.push(...topRsi);
     for (let i = 0; i < top.length; i++) {
       const x = top[i];
       const q = qMap.get(x.code) || {};
       x.price = q.price ?? null;
       x.pct = q.pct ?? null;
-      const vs = tArr[i] && tArr[i].length ? vwapSignal(tArr[i]) : { signal: '分时不可用', vwap: null, dev: null, note: '' };
+      const tm = tMap.get(x.code);
+      const vs = tm && tm.length ? vwapSignal(tm) : { signal: '分时不可用', vwap: null, dev: null, note: '' };
       x.signal = vs.signal;
       x.dev = vs.dev;
       x.vwap = vs.vwap;
       x.chaseMax = x.vwap ? +(x.vwap * 1.015).toFixed(3) : (x.ma10Dist != null && x.price ? +(x.price / (1 + x.ma10Dist / 100) * 1.06).toFixed(3) : null);
       x.pbBuy = x.vwap ? +(x.vwap * 0.997).toFixed(3) : (x.ma10Dist != null && x.price ? +(x.price / (1 + x.ma10Dist / 100)).toFixed(3) : null);
       x.ma10 = x.ma10Dist != null && x.price ? +(x.price / (1 + x.ma10Dist / 100)).toFixed(3) : null;
+      x.execHint = x.premWarn
+        ? `🔴 溢价 ${x.qdiiPrem}% > 3% 禁买`
+        : x.aboveMa60 === false
+          ? `⚠ 破MA60 下跌趋势慎接飞刀，建议放弃`
+          : `回踩 ≤${x.pbBuy} 轻仓低吸 · 破 MA10(${x.ma10}) 止损`;
       const bt = backtestSignalMap().get('回踩低吸');
       x.win = bt ? bt.win : null;
       x.winN = bt ? bt.n : null;
@@ -1467,8 +1570,8 @@ export async function buildEtfops(state, opts = {}) {
 
   // ═══ 存档
 
-  // ═══ 长线低估（技术面+蛋卷估值双确认，扫描结果缓存供存档/展示）═══
-  try { await scanLong(); } catch { /* 长线扫描失败不影响其他方案 */ }
+  // ═══ 长线低估（250日年线+技术面+蛋卷估值双确认+溢价过滤）═══
+  try { await scanLong(qdiiPrem); } catch { /* 长线扫描失败不影响其他方案 */ }
 
   // ═══ 综合选优（2026-11-10 用户目标：融合全部信号，输出「今天最可能赚钱的 ETF」排名）═══
   // 七分量：方向强度 / 自身强度(当日+5日动量) / 时点(分时VWAP·日线回踩) / 长线低估 / 竞价确认 / 大盘环境 / 国家队护盘
@@ -1739,26 +1842,26 @@ function longRowsOut() {
 }
 let stateLong = [];
 
-// 重构：buildEtfops 内长线段改为填充 stateLong —— 在上方 return 前调用 scanLong
-export async function scanLong() {
+// 重构：buildEtfops 内长线段改为填充 stateLong（统一复用 260 根前复权日K + 溢价过滤）
+export async function scanLong(qdiiPrem = {}) {
   const pool = new Map();
   for (const m of DIR_ETF_MAP) for (const e of m.etfs) if (!pool.has(e.code)) pool.set(e.code, e.name);
   for (const t of T0_POOL) if (!pool.has(t.code)) pool.set(t.code, t.name);
   const djCache = getDanjuan();
   const djMap = new Map((djCache.items || []).map((x) => [x.name, x]));
   const codes = [...pool.keys()];
-  const arr = await mapLimit(codes, 4, (c) => etfDailyQfq(c, 90).catch(() => null));
+  const arr = await mapLimit(codes, 4, (c) => etfDailyQfq(c, 260).catch(() => null));
   const out = [];
   for (let i = 0; i < codes.length; i++) {
     const bars = arr[i];
     if (!bars || bars.length < 25) continue;
     const name = pool.get(codes[i]);
     const dj = (DJ_NAME_MAP[codes[i]] && djMap.get(DJ_NAME_MAP[codes[i]])) || null;
-    const t = techScore(bars, dj);
+    const t = techScore(bars, dj, qdiiPrem[codes[i]] ?? null);
     if (!t || !t.suggestion) continue;
     out.push({ code: codes[i], name, ...t, price: bars.at(-1).close });
   }
-  out.sort((a, b) => b.score - a.score);
+  out.sort((a, b) => (b.doubleOk ? 1 : 0) - (a.doubleOk ? 1 : 0) || (b.stabilized ? 1 : 0) - (a.stabilized ? 1 : 0) || b.score - a.score);
   stateLong = out;
   return out;
 }
