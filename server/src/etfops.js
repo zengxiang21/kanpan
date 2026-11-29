@@ -713,111 +713,109 @@ async function buildRotation(qdiiPrem = {}, envLevel = 'cool', day = shDay()) {
     const trimPx = r.ma250 ? +(r.ma250 * 1.20).toFixed(3) : null;
 
     let badge = '⚪ 不急着买', tone = 'neutral', action = '';
-    let newPlan = '', holdPlan = '', tranches = 3, stepRatio = 0.3, buyToday = false;
+    let newPlan = '', holdPlan = '', buyToday = false;
 
     if (r.premWarn) {
       badge = '🔴 溢价禁买';
       tone = 'danger';
       action = `溢价 ${r.qdiiPrem}% > 3%，严禁买入`;
-      newPlan = `今日不买（0元）；该份资金先放货币基金/十年国债吃息，等溢价回落 <3% 再分 3 笔慢慢建`;
-      holdPlan = `不加仓；若仓位超标可逢高减至目标占比，等溢价 <3% 再回补`;
-      tranches = 0; stepRatio = 0; buyToday = false;
+      newPlan = `今日不买（0元）；该份资金先放货币基金/十年国债吃息，等溢价回落 <3% 再按分批节奏慢慢建`;
+      holdPlan = `不加仓；若仓位超标可分 3~4 笔逢高慢减至目标占比，等溢价 <3% 再回补`;
+      buyToday = false;
       briefBits.push(`${r.name}溢价禁买`);
     } else if (r.safeHaven) {
       const extraNote = premBlockedNames.length ? `（含暂泊 ${premBlockedNames.join('/')} 的闲置资金）` : '';
-      tranches = 2; stepRatio = 0.5; buyToday = (r.pct ?? 0) <= 0.1;
+      buyToday = (r.pct ?? 0) <= 0.1;
       if (hasOverheat && !hasGoldPit) {
         badge = '🛡 承接止盈'; tone = 'info';
         action = `接纳过热止盈资金吃息`;
-        newPlan = `不必一天打满：可分 2 笔在 ≤${buy1} 买入（或先放货币基金/逆回购），随用随调${extraNote}`;
-        holdPlan = `把过热资产止盈卖出的资金转入本债吃息`;
+        newPlan = `不必一天打满：可分批在 ≤${buy1} 买入，未买资金先放货基/逆回购吃息${extraNote}`;
+        holdPlan = `把过热资产分批止盈的资金转入本债吃息`;
       } else if (hasGoldPit) {
         badge = '💰 弹药库备战'; tone = 'info';
         action = `留底线 ≥15%，余钱随时抄底黄金坑`;
-        newPlan = `不急于全买：先买一部分打底（挂 ≤${buy1}），其余可留现金/货基随时低吸黄金坑${extraNote}`;
+        newPlan = `先分批买一部分打底（挂 ≤${buy1}），其余留现金/货基随时低吸黄金坑${extraNote}`;
         holdPlan = `保留 ≥15% 底线，超出部分等黄金坑回调到买点时再分批调拨`;
       } else {
         badge = '🛡 压舱吃息'; tone = 'neutral';
         action = `稳健吃息，随时可分批买`;
-        newPlan = `波动极小不急着全买：分 2 笔在 ≤${buy1} 慢慢建，未买部分放货基吃息${extraNote}`;
+        newPlan = `波动极小不急着全买：按节奏分批在 ≤${buy1} 买入，未买部分放货基吃息${extraNote}`;
         holdPlan = `安心持有不动；月末合计偏离 ≥8% 再统一调仓`;
       }
     } else if (dev != null && dev <= -10) {
-      tranches = 3; stepRatio = 0.33;
       if ((r.pct ?? 0) <= -0.5 || r.signal === '低吸买') {
-        badge = '🟢 今日可买1笔'; tone = 'buy'; buyToday = true;
+        badge = '🟢 今日可接1笔'; tone = 'buy'; buyToday = true;
         action = `低于年线 ${Math.abs(dev)}%，今日回调满足低吸条件`;
-        newPlan = `不用一次买完，分 3 笔建：① 今日可先买 1/3（挂 ≤${buy1}，超 ${noChase} 不追）；② 跌至 ≤${buy2} 补 1/3；③ 后续 1~2 周企稳补完`;
-        holdPlan = `今日可先补欠配的 1/3（挂 ≤${buy1}），若继续下探 ≤${buy2} 再补第二笔`;
+        newPlan = `按分批节奏慢慢建：今日可先接 1 笔（挂 ≤${buy1}，超 ${noChase} 不追）；之后每周绿盘接 1 笔，若再跌至 ≤${buy2}（每跌 3~5%）可加速多接 1 笔`;
+        holdPlan = `今日可先补 1 笔（挂 ≤${buy1}），若继续下探 ≤${buy2} 再接下一笔，资金从十年国债分批调拨`;
       } else if ((r.pct ?? 0) >= 1.5) {
         badge = '⏳ 黄金坑 · 今日可不买'; tone = 'buy'; buyToday = false;
         action = `低于年线 ${Math.abs(dev)}%，但今日已涨 +${r.pct}%，不追高`;
-        newPlan = `今日完全可以不买；若想挂单只在回踩 ≤${buy1} 试接 1/3（不成交就等明天/下周），分 3 笔慢慢建，跌到 ≤${buy2} 再接第二笔`;
-        holdPlan = `已低估但今日大涨不追，今天不动，等回踩 ≤${buy1} 再小幅补仓`;
+        newPlan = `今日完全可以不买；若想挂单只在回踩 ≤${buy1} 试接 1 笔（不成交就等明天/下周），跌到 ≤${buy2} 再接下一笔`;
+        holdPlan = `已低估但今日大涨不追，今天不动，等回踩 ≤${buy1} 再慢补 1 笔`;
       } else {
-        badge = '🟢 黄金坑 · 到价才买'; tone = 'buy'; buyToday = true;
-        action = `低于年线 ${Math.abs(dev)}%，按 3 笔梯度慢建`;
-        newPlan = `不急于全买，分 3 笔：① 回踩 ≤${buy1} 接第一笔 1/3（不到价今天可买 0 元）；② 跌至 ≤${buy2} 接第二笔；③ 隔 1~2 周接完`;
-        holdPlan = `有回踩 ≤${buy1} 时补一笔，不到价就等，资金可从十年国债调拨`;
+        badge = '🟢 黄金坑 · 到价接1笔'; tone = 'buy'; buyToday = true;
+        action = `低于年线 ${Math.abs(dev)}%，按分批梯度慢建`;
+        newPlan = `到价才买：回踩 ≤${buy1} 接 1 笔（不到价今天买 0 元）；后续按周绿盘定投，跌破 ≤${buy2}（每跌 3~5%）再补 1 笔`;
+        holdPlan = `回踩 ≤${buy1} 时补 1 笔，不到价就等，不急于一次补齐`;
       }
-      briefBits.push(`${r.name}黄金坑(不追高·≤${buy1}分3笔)`);
+      briefBits.push(`${r.name}黄金坑(≤${buy1}分批慢接)`);
     } else if (dev != null && dev >= 20) {
-      badge = (r.pct ?? 0) >= 1.0 || r.signal === '高抛卖' ? '🟠 今日可逢高减仓' : '🟠 过热 · 今日不买';
-      tone = 'trim'; tranches = 0; stepRatio = 0; buyToday = false;
+      badge = (r.pct ?? 0) >= 1.0 || r.signal === '高抛卖' ? '🟠 今日可慢减1笔' : '🟠 过热 · 今日不买';
+      tone = 'trim'; buyToday = false;
       action = `超年线 +${dev}%，只卖不买`;
-      newPlan = `今日不买（偏贵）；等回调至年线附近再建，这笔钱先放货基/十年国债吃息`;
-      holdPlan = `分 2 笔把超配部分减至目标（现价或冲高 ≥${noChase} 先卖一半），保留底仓不清零，利润转国债`;
-      briefBits.push(`${r.name}过热不买/逢高减`);
+      newPlan = `今日不买（偏贵）；等回调至年线附近再开始分批建，资金先放货基/十年国债吃息`;
+      holdPlan = `不一次性卖飞，分 3~4 笔逢高慢减至目标（现价或冲高 ≥${noChase} 先减 1/3 超配，每涨 3~5% 再减一笔），保留底仓不清零，利润转国债`;
+      briefBits.push(`${r.name}过热不买/逢高慢减`);
     } else if (dev != null && dev <= -3) {
-      tranches = 3; stepRatio = 0.33;
       const dipNow = (r.pct ?? 0) <= -0.3 || r.signal === '低吸买';
       buyToday = dipNow;
       badge = dipNow ? '🔵 偏低位可接1笔' : '⏳ 偏低位 · 等回踩';
       tone = 'info';
-      action = `略低于年线 ${Math.abs(dev)}%，逢绿盘分 3 笔建`;
-      newPlan = `不必今天买完，分 3 笔（每次 1/3）：仅在绿盘回踩 ≤${buy1} 时接一笔，其余间隔 1~2 周或跌至 ≤${buy2} 再买`;
-      holdPlan = `维持目标占比；有新钱定投时优先在 ≤${buy1} 低吸本标的`;
+      action = `略低于年线 ${Math.abs(dev)}%，逢绿盘分批慢建`;
+      newPlan = `仅在绿盘回踩 ≤${buy1} 时接 1 笔（不到价不买），之后每周或每跌 3~5%（≤${buy2}）再接下一笔`;
+      holdPlan = `维持目标占比；有新钱定投时优先在 ≤${buy1} 慢接 1 笔本标的`;
     } else if (dev != null && dev >= 12) {
-      badge = '⏳ 偏高 · 今日不买'; tone = 'warn'; tranches = 4; stepRatio = 0.25; buyToday = false;
+      badge = '⏳ 偏高 · 今日不买'; tone = 'warn'; buyToday = false;
       action = `高于年线 +${dev}%，今日观望不追`;
-      newPlan = `今日建议不买；位置偏高，等回踩 ≤${buy1} 或按月定投分 4 笔慢建，绝不一次性追高`;
-      holdPlan = `今日不动不加仓；若后续涨破 ${trimPx}（年线+20%）再止盈减仓`;
+      newPlan = `今日建议不买；位置偏高，等回踩 ≤${buy1} 再开始按月小笔慢建，绝不追高`;
+      holdPlan = `今日不动不加仓；若后续涨破 ${trimPx}（年线+20%）再分 3~4 笔慢减`;
     } else {
       const dipNow = (r.pct ?? 0) <= -0.5 || r.signal === '低吸买';
-      tranches = 3; stepRatio = 0.33; buyToday = dipNow;
+      buyToday = dipNow;
       badge = dipNow ? '⚪ 绿盘可接1笔' : '⏳ 健康区 · 今日可不买';
       tone = 'neutral';
-      action = `距年线 ${dev != null ? `${dev >= 0 ? '+' : ''}${dev}%` : '—'}，不急于一次性建仓`;
+      action = `距年线 ${dev != null ? `${dev >= 0 ? '+' : ''}${dev}%` : '—'}，按周/月分批慢建`;
       newPlan = dipNow
-        ? `分 3 笔慢建：今日绿盘可在 ≤${buy1} 先买 1/3（超 ${noChase} 不追），剩余 2 笔隔周或回踩 ≤${buy2} 再接`
-        : `今天没回调可以不买；计划分 3 笔（每次 1/3）逢绿盘 ≤${buy1} 或按月定投慢慢建完`;
-      holdPlan = `今日不动；跌破 ${goldPitPx ?? '年线-10%'} 再多买，涨破 ${trimPx ?? '年线+20%'} 再止盈`;
+        ? `今日绿盘可在 ≤${buy1} 先接 1 笔（超 ${noChase} 不追），其余按周绿盘或回踩 ≤${buy2} 慢慢接完`
+        : `今天没回调可以不买；按周/每两周逢绿盘 ≤${buy1} 接 1 笔，跌至 ≤${buy2} 可多接 1 笔`;
+      holdPlan = `今日不动；跌破 ${goldPitPx ?? '年线-10%'} 再分批多买，涨破 ${trimPx ?? '年线+20%'} 再分批慢减`;
     }
-    r.execPlan = { buy1, buy2, noChase, goldPitPx, trimPx, tranches, stepRatio, buyToday, newPlan, holdPlan };
+    r.execPlan = { buy1, buy2, noChase, goldPitPx, trimPx, buyToday, newPlan, holdPlan };
     r.dailyAction = { badge, tone, action };
     r.buyAdvice = `${badge} · ${action}`;
   }
 
-  // 卫星端也改为不催单的理性节奏
+  // 卫星端也改为按批慢建/慢减
   if (satTarget) {
     const sBuy1 = satTarget.pbBuy ?? satTarget.price;
     const sNoChase = satTarget.chaseMax ?? +(sBuy1 * 1.015).toFixed(3);
     satTarget.execPlan = satTarget.safeHaven
       ? {
           buy1: sBuy1, noChase: sNoChase,
-          newPlan: `当前核心 4 池全破位，卫星 50% 不买权益：闲置资金先放货币基金/逆回购，或分 2 笔在 ≤${sBuy1} 买十年国债吃息，等有标的站稳 MA20 且动量转正再进场`,
+          newPlan: `当前核心 4 池全破位，卫星 50% 不买权益：资金先放货币基金/逆回购，或分批在 ≤${sBuy1} 买十年国债吃息，等有标的站稳 MA20 且动量转正再分批进场`,
           holdPlan: `继续持十年国债/货基防守，每日收盘看核心 4 池是否达标，不提前抄底`,
         }
       : {
           buy1: sBuy1, noChase: sNoChase,
-          newPlan: `不用一天买满，分 2~3 笔建仓 ${satTarget.name}：盘中回踩 ≤${sBuy1} 先买 1/2（高于 ${sNoChase} 今天就等），确认站稳 MA20(${satTarget.ma20}) 再补完`,
-          holdPlan: `${actionDetail}；收盘跌破 MA20(${satTarget.ma20}) 次日无条件止损切十年国债`,
+          newPlan: `不用一次打满，分 3~5 笔慢建 ${satTarget.name}：盘中回踩 ≤${sBuy1} 先接 1 笔（高于 ${sNoChase} 今天就等），确认站稳 MA20(${satTarget.ma20}) 再逐笔补齐`,
+          holdPlan: `${actionDetail}；收盘跌破 MA20(${satTarget.ma20}) 次日止损切十年国债`,
         };
   }
 
   const dailyBrief = briefBits.length
-    ? `${briefBits.join(' · ')}（不到低吸价今天可买 0 元，分批慢建）`
-    : '今日无急迫操作 · 不必强行下单，等回调到低吸价再分批建';
+    ? `${briefBits.join(' · ')}（不到低吸价今日买 0 元，分批慢建/慢减）`
+    : '今日无急迫操作 · 不必强行下单，等回调到低吸价再接 1 笔';
 
   const coreSatellite = {
     version: 'v2-core-satellite-timing',

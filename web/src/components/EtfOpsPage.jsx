@@ -56,10 +56,18 @@ export default function EtfOpsPage({ onOpenStock }) {
   const [budgetWan, setBudgetWan] = useState(() => {
     try { const v = Number(localStorage.getItem('kanpan_cs_budget_wan')); return v > 0 ? v : 10; } catch { return 10; }
   });
+  const [tranches, setTranches] = useState(() => {
+    try { const v = Number(localStorage.getItem('kanpan_cs_tranches')); return v >= 2 && v <= 20 ? v : 8; } catch { return 8; }
+  });
   const saveBudget = (v) => {
     const n = Math.max(0.5, Math.min(10000, Number(v) || 10));
     setBudgetWan(n);
     try { localStorage.setItem('kanpan_cs_budget_wan', String(n)); } catch { /* ignore */ }
+  };
+  const saveTranches = (v) => {
+    const n = Math.max(2, Math.min(20, Math.round(Number(v) || 8)));
+    setTranches(n);
+    try { localStorage.setItem('kanpan_cs_tranches', String(n)); } catch { /* ignore */ }
   };
   const [dipMode, setDipMode] = useState('ma10'); // ma10=原缩量回踩MA10 | rsi2=强趋势RSI(2)低吸
   const [longSub, setLongSub] = useState('dip'); // dip=长线抄底 | temp=温度计 | plan=行业方案
@@ -304,16 +312,26 @@ export default function EtfOpsPage({ onOpenStock }) {
             {/* 顶部一行控制条：预算 + 建仓/持仓切换 + 底仓模式 */}
             <div className="panel" style={{ marginBottom: 10, padding: '8px 12px', display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
               <span style={{ fontSize: 12 }}>
-                计划总资金
+                总资金
                 <input
                   type="number"
                   step="1"
                   min="1"
                   value={budgetWan}
                   onChange={(e) => saveBudget(e.target.value)}
-                  style={{ width: 58, margin: '0 4px', padding: '2px 6px', borderRadius: 4, border: '1px solid var(--border)', background: 'var(--bg)', color: 'var(--text)', textAlign: 'right', fontWeight: 700 }}
+                  style={{ width: 54, margin: '0 4px', padding: '2px 6px', borderRadius: 4, border: '1px solid var(--border)', background: 'var(--bg)', color: 'var(--text)', textAlign: 'right', fontWeight: 700 }}
                 />
-                <b>万</b>（底仓 {fmtY(baseYuan)} + 卫星 {fmtY(satYuan)}）
+                <b>万</b> · 分
+                <input
+                  type="number"
+                  step="1"
+                  min="2"
+                  max="20"
+                  value={tranches}
+                  onChange={(e) => saveTranches(e.target.value)}
+                  style={{ width: 44, margin: '0 4px', padding: '2px 5px', borderRadius: 4, border: '1px solid var(--border)', background: 'var(--bg)', color: 'var(--text)', textAlign: 'right', fontWeight: 700 }}
+                />
+                <b>笔</b>慢建/慢减（底仓 {fmtY(baseYuan)} + 卫星 {fmtY(satYuan)}）
               </span>
               <span className="flex-sp" />
               <div style={{ display: 'flex', gap: 4 }}>
@@ -351,8 +369,9 @@ export default function EtfOpsPage({ onOpenStock }) {
                       const effAmt = acctStage === 'new' && r.safeHaven ? amt + parkedYuan : (r.premWarn && acctStage === 'new' ? 0 : amt);
                       const da = r.dailyAction || {};
                       const ep = r.execPlan || {};
-                      const stepRatio = ep.stepRatio ?? ep.todayRatio ?? 0;
-                      const stepAmt = acctStage === 'new' && stepRatio > 0 ? effAmt * stepRatio : 0;
+                      const blocked = r.premWarn || (r.ma250Dev != null && r.ma250Dev >= 20);
+                      const effTranches = r.safeHaven ? Math.max(2, Math.round(tranches / 2)) : tranches;
+                      const stepAmt = !blocked && effAmt > 0 ? effAmt / effTranches : 0;
                       const stepLots = lotsOf(stepAmt, ep.buy1 || r.price);
                       const toneCls = da.tone === 'buy' ? 'lb-green'
                         : da.tone === 'danger' ? 'lb-high'
@@ -389,9 +408,9 @@ export default function EtfOpsPage({ onOpenStock }) {
                           <td style={{ whiteSpace: 'normal', lineHeight: 1.45, maxWidth: 380 }}>
                             <div>
                               {da.badge && <span className={`lb ${toneCls}`} style={{ marginRight: 6, fontSize: 10.5 }}>{da.badge}</span>}
-                              {acctStage === 'new' && stepAmt > 0 && (
+                              {stepAmt > 0 && (
                                 <span className={ep.buyToday ? 'up bold' : 'muted'} style={{ fontSize: 11.5 }}>
-                                  {ep.buyToday ? '单笔参考' : '到价单笔'} {fmtY(stepAmt)}{stepLots > 0 ? `（约 ${stepLots} 份）` : ''}
+                                  每笔(1/{effTranches}) {fmtY(stepAmt)}{stepLots > 0 ? ` ≈ ${stepLots} 份` : ''}
                                 </span>
                               )}
                             </div>
