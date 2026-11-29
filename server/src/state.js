@@ -41,6 +41,7 @@ import { buildTailpick } from './tailpick.js';
 import { recordAuctionSample } from './auctionsample.js';
 import { refreshRiskGate } from './riskgate.js';
 import { dynamicSealThreshold } from './stockgene.js';
+import { fetchFuturesStrip } from './crossmarket.js';
 
 function auctionSavedToday(day) {
   return !!getAuctionByDate(day);
@@ -703,11 +704,13 @@ export async function refreshTick() {
   })();
 
   const sealThreshold = dynamicSealThreshold(emotionScoreVal);
+  const futuresStrip = await fetchFuturesStrip().catch(() => state.tick?.futuresStrip || null);
 
   state.tick = {
     phase: marketPhase(),
     tradingDay: state.tradingDay,
     indices,
+    futuresStrip,
     amount2m,
     prevAmount: state.prevAmount,
     amountDeltaPct: envAmountDeltaPct != null ? envAmountDeltaPct : (state.prevAmount && amount2m > 0 ? (amount2m / state.prevAmount - 1) * 100 : null),

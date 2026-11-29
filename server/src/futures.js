@@ -24,13 +24,34 @@
 const HEADERS_SINA = { Referer: 'https://finance.sina.com.cn', 'User-Agent': 'Mozilla/5.0' };
 const HEADERS_TX = { Referer: 'https://gu.qq.com', 'User-Agent': 'Mozilla/5.0' };
 
-// 新浪期货代码 → 展示名；与 em.js 的 FUTURES 保持一致
+// 新浪外盘期货代码 → 展示名；与 em.js / crossmarket.js 保持一致
 export const FUTURE_MAP = {
   NQ: '纳斯达克期货',
   ES: '标普500期货',
   YM: '道琼斯期货',
   CHA50CFD: '富时A50期货',
+  HSI: '恒生指数期货',
+  GC: 'COMEX黄金',
+  CL: 'WTI原油',
+  HG: '美铜(COMEX)',
+  SI: '纽约白银',
 };
+
+// 新浪国内期货主连代码（nf_ 前缀）→ 展示名
+export const INNER_FUTURE_MAP = {
+  IM0: '中证1000期指连续',
+  IC0: '中证500期指连续',
+  IF0: '沪深300期指连续',
+  IH0: '上证50期指连续',
+  T0: '10年期国债期货连续',
+  TL0: '30年期国债期货连续',
+  AU0: '沪金连续',
+  AG0: '沪银连续',
+  CU0: '沪铜连续',
+  LC0: '碳酸锂连续',
+  SC0: '上海原油连续',
+};
+const CFFEX_SYMS = new Set(['IM0', 'IC0', 'IF0', 'IH0', 'T0', 'TL0']);
 
 // 腾讯美股指数代码 → 展示名
 export const INDEX_MAP = {
@@ -136,11 +157,76 @@ async function indexQuote(symbol) {
   };
 }
 
+// ---------------- 国内期货主连（新浪 nf_*） ----------------
+
+async function innerFutureKline(symbol, bars) {
+  const sym = String(symbol || '').toUpperCase();
+  if (!INNER_FUTURE_MAP[sym]) throw new Error(`不支持的国内期货代码: ${sym}`);
+  const txt = await fetchGBK(
+    `https://stock2.finance.sina.com.cn/futures/api/jsonp.php/var%20_K=/InnerFuturesNewService.getDailyKLine?symbol=${sym}`,
+  );
+  const d = parseJsonp(txt);
+  if (!Array.isArray(d) || !d.length) throw new Error('空K线');
+  return d.slice(-bars).map((b) => [b.d, +b.o, +b.c, +b.h, +b.l, +b.v || 0]);
+}
+
+async function innerFutureQuote(symbol) {
+  const sym = String(symbol || '').toUpperCase();
+  if (!INNER_FUTURE_MAP[sym]) throw new Error(`不支持的国内期货代码: ${sym}`);
+  const txt = await fetchGBK(`https://hq.sinajs.cn/list=nf_${sym}`);
+  const m = new RegExp(`hq_str_nf_${sym}="([^"]*)"`).exec(txt);
+  if (!m) throw new Error('无行情返回');
+  const f = m[1].split(',');
+  if (CFFEX_SYMS.has(sym)) {
+    const price = parseFloat(f[3]);
+    const prevSettle = parseFloat(f[14]) || parseFloat(f[13]);
+    if (!price) throw new Error('现价为空');
+    return {
+      code: `nf_${sym}`,
+      name: f[49] || INNER_FUTURE_MAP[sym],
+      kind: 'inner_future',
+      price,
+      prevClose: prevSettle || null,
+      change: prevSettle ? +(price - prevSettle).toFixed(2) : null,
+      pct: prevSettle ? +(((price - prevSettle) / prevSettle) * 100).toFixed(2) : 0,
+      high: parseFloat(f[1]) || null,
+      low: parseFloat(f[2]) || null,
+      limitUp: parseFloat(f[9]) || null,
+      limitDown: parseFloat(f[10]) || null,
+      vol: parseInt(f[4], 10) || 0,
+      oi: Math.round(parseFloat(f[6]) || 0),
+      time: f[37] || null,
+      date: f[36] || null,
+    };
+  }
+  const price = parseFloat(f[8]);
+  const prevSettle = parseFloat(f[10]) || parseFloat(f[5]);
+  if (!price) throw new Error('现价为空');
+  const tRaw = String(f[1] || '');
+  const time = tRaw.length === 6 ? `${tRaw.slice(0, 2)}:${tRaw.slice(2, 4)}:${tRaw.slice(4, 6)}` : tRaw || null;
+  return {
+    code: `nf_${sym}`,
+    name: f[0] || INNER_FUTURE_MAP[sym],
+    kind: 'inner_future',
+    price,
+    prevClose: prevSettle || null,
+    change: prevSettle ? +(price - prevSettle).toFixed(2) : null,
+    pct: prevSettle ? +(((price - prevSettle) / prevSettle) * 100).toFixed(2) : 0,
+    high: parseFloat(f[3]) || null,
+    low: parseFloat(f[4]) || null,
+    vol: parseInt(f[14], 10) || 0,
+    oi: Math.round(parseFloat(f[13]) || 0),
+    time,
+    date: f[17] || null,
+  };
+}
+
 // ---------------- 统一入口：按 code 前缀分流 ----------------
 
-/** 是否支持看K线的外盘品种 */
+/** 是否支持看K线的期货/外盘品种 */
 export function isKlineable(code) {
   const c = String(code || '');
+  if (c.startsWith('nf_')) return !!INNER_FUTURE_MAP[c.slice(3).toUpperCase()];
   if (c.startsWith('hf_')) return !!FUTURE_MAP[c.slice(3).toUpperCase()];
   if (c.startsWith('us')) return !!INDEX_MAP[c.slice(2).toUpperCase()];
   return false;
@@ -149,15 +235,17 @@ export function isKlineable(code) {
 export async function getKline(code, bars = 120) {
   const n = clampBars(bars);
   const c = String(code || '');
+  if (c.startsWith('nf_')) return innerFutureKline(c.slice(3), n);
   if (c.startsWith('hf_')) return futureKline(c.slice(3), n);
   if (c.startsWith('us')) return indexKline(c.slice(2), n);
-  throw new Error(`不支持的外盘代码: ${c}`);
+  throw new Error(`不支持的期货/外盘代码: ${c}`);
 }
 
 export async function getQuote(code) {
   const c = String(code || '');
+  if (c.startsWith('nf_')) return innerFutureQuote(c.slice(3));
   if (c.startsWith('hf_')) return futureQuote(c.slice(3));
   if (c.startsWith('us')) return indexQuote(c.slice(2));
-  throw new Error(`不支持的外盘代码: ${c}`);
+  throw new Error(`不支持的期货/外盘代码: ${c}`);
 }
 

@@ -359,13 +359,13 @@ export default function App() {
       <main className="content">
         {dataError && <div className="data-error-bar">{dataError}</div>}
         {stock ? (
-          // 外盘期货（code 形如 hf_NQ）与 A 股是两套数据源，分流到各自的详情页
-          String(stock.code).startsWith('hf_')
+          // 国内期货(nf_*) / 外盘期货(hf_*) / 美股指数(us*) 分流到 FutureDetail
+          /^(nf_|hf_|us)/i.test(String(stock.code))
             ? <FutureDetail code={stock.code} name={stock.name} onBack={closeStock} />
             : <StockDetail code={stock.code} name={stock.name} onBack={closeStock} onWatch={addWatch} onOpenStock={openStock} />
         ) : (
           <>
-            {showStrip && <IndexStrip tick={tick} />}
+            {showStrip && <IndexStrip tick={tick} onOpenStock={openStock} onOpenPage={openPage} />}
             <PageErrorBoundary resetKey={`${navMode}:${classicTab}:${route.page}:${route.tab}`}>
               <Suspense fallback={<div className="empty" style={{ padding: 24 }}>页面加载中…</div>}>
                 {navMode === 'compact' && shellPage ? (

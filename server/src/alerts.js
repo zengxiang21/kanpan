@@ -138,6 +138,49 @@ export async function runAlertEngine(state, phase = 'open') {
   }
   prevZtCount = ztCount;
 
+  // 5) 股指期货抢跑 / 提前涨跌停实时预警（IM/IC/IF/IH 领先现货直接提示对应 ETF）
+  const cffex = tick?.futuresStrip?.cffex || [];
+  for (const f of cffex) {
+    if (!f || f.pct == null) continue;
+    const leadTxt = f.leadPct != null ? ` · 领先现货 ${f.leadPct >= 0 ? '+' : ''}${f.leadPct}%` : '';
+    if (f.isLimitUp) {
+      fire(`fut_limup_${f.short}_${tick?.tradingDay}`, {
+        type: 'futures', level: 'hot', priority: 'critical', code: f.code, name: f.name,
+        title: `🔥 ${f.name}(${f.short}) 封死涨停！`,
+        body: `现价 ${f.price} (+${f.pct}%${f.sealLots ? ` · 封单 ${f.sealLots} 手` : ''}${leadTxt}) → 关注 ${f.etfName}(${f.etfCode}) 补涨/回踩买点`,
+      });
+    } else if (f.isNearLimitUp) {
+      fire(`fut_nearup_${f.short}_${tick?.tradingDay}`, {
+        type: 'futures', level: 'hot', priority: 'critical', code: f.code, name: f.name,
+        title: `🚀 ${f.name}(${f.short}) 逼近涨停 (+${f.pct}%)`,
+        body: `距涨停仅 ${f.distToUp ?? '?'}%${leadTxt} → 盯紧 ${f.etfName}(${f.etfCode}) 顺势介入`,
+      });
+    } else if (f.isLimitDown || f.isNearLimitDown) {
+      fire(`fut_down_${f.short}_${tick?.tradingDay}`, {
+        type: 'futures', level: 'hot', priority: 'critical', code: f.code, name: f.name,
+        title: `🚨 ${f.name}(${f.short}) ${f.isLimitDown ? '封死跌停' : '逼近跌停'} (${f.pct}%)`,
+        body: `期货极端砸盘${leadTxt} → 严禁抄底 ${f.etfName}(${f.etfCode})，立即防守`,
+      });
+    } else {
+      if (f.leadPct != null && f.leadPct >= 1.5 && f.pct >= 1.5) {
+        fire(`fut_lead_${f.short}_${tick?.tradingDay}`, {
+          type: 'futures', level: 'warn', priority: 'normal', code: f.code, name: f.name,
+          title: `⚡ ${f.name}(${f.short}) 抢跑领先现货 +${f.leadPct}%`,
+          body: `期货 +${f.pct}% vs 现货 +${f.spotPct}% → 留意 ${f.etfName}(${f.etfCode}) 补涨`,
+        });
+      }
+      for (const th of [3, 5]) {
+        if (f.pct >= th) {
+          fire(`fut_pct_${th}_${f.short}_${tick?.tradingDay}`, {
+            type: 'futures', level: th >= 5 ? 'hot' : 'warn', priority: th >= 5 ? 'critical' : 'normal', code: f.code, name: f.name,
+            title: `📈 ${f.name}(${f.short}) 急涨破 +${th}%`,
+            body: `现价 ${f.price} (+${f.pct}%${leadTxt}) → 对应 ${f.etfName}(${f.etfCode})`,
+          });
+        }
+      }
+    }
+  }
+
   while (feed.length && feed[0].ts < now - WINDOW) feed.shift();
 }
 
@@ -145,6 +188,7 @@ export function getAlerts() {
   return {
     alerts: feed.slice().reverse(),
     rules: [
+      { type: 'futures', label: '期指抢跑', desc: 'IM/IC/IF/IH 封涨跌停、急涨破 3/5% 或领先现货 ≥+1.5% 秒推' },
       { type: 'bigorder', label: '大单', desc: '分钟放量≥3倍+价格急动=主动大单；连续2分钟升级持续大单' },
       { type: 'zhaban', label: '炸板', desc: '涨停池股票开板回落' },
       { type: 'zt', label: '新涨停', desc: '进入涨停池（≥3 板高亮）' },

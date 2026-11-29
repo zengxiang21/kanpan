@@ -13,8 +13,24 @@ import { useEffect, useState } from 'react';
 import { fmtPrice, fmtPct, pctCls } from '../lib/format.js';
 import CandleChart from './CandleChart.jsx';
 
-// 对 A 股的映射方向，与盘前页外围面板口径一致
+// 对 A 股的映射方向，与盘前页/跨市场雷达口径一致
 const A_SHARE_MAP = {
+  IM0: '中证1000期指主连 → 对标 中证1000ETF(512100) / 小盘成长 / 微盘题材；盘中急拉或提前封涨停是极强补涨先行信号',
+  IC0: '中证500期指主连 → 对标 中证500ETF(510500) / 中盘制造与科技成长',
+  IF0: '沪深300期指主连 → 对标 沪深300ETF(510300) / 核心机构权重股',
+  IH0: '上证50期指主连 → 对标 上证50ETF(510050) / 金融蓝筹与大盘权重',
+  TL0: '30年期国债期货 → 股债跷跷板核心锚：长债放量急跌通常意味着资金流出债市冲向股市',
+  T0: '10年期国债期货 → 利率与避险情绪锚，对标 十年国债ETF(511260)',
+  AU0: '沪金连续 → 对标 黄金ETF(518880) 与黄金矿业股，夜盘即可反映隔夜避险走势',
+  AG0: '沪银连续 → 贵金属高弹性风向标，联动有色与黄金板块',
+  CU0: '沪铜连续 → 对标 有色金属ETF(512400) 与铜矿龙头，宏观复苏先行指标',
+  LC0: '碳酸锂连续 → 对标 电池ETF(159755) / 新能源车ETF(515030) / 锂矿板块',
+  SC0: '上海原油连续 → 对标 南方原油(501018) / 油气周期与化工板块',
+  HSI: '恒生指数期货 → 9:15 开盘领先 A 股，直接联动 恒生科技ETF(513130) 与外资风险偏好',
+  GC: 'COMEX 纽约黄金 → 国际金价总锚，对标 黄金ETF(518880)',
+  CL: 'WTI 原油期货 → 全球能源与通胀预期基准',
+  HG: 'COMEX 美铜 → 全球工业周期风向，对标 有色金属ETF(512400)',
+  SI: 'COMEX 纽约白银 → 贵金属高弹性品种',
   NQ: '算力 / 光模块 / PCB / 液冷 / 电源 —— 科技股开盘风向标，近 23.5 小时连续交易',
   ES: '全球风险偏好先行指标，影响北向资金与整体开盘情绪',
   YM: '权重 / 价值风格先行，影响大盘蓝筹开盘',
@@ -58,8 +74,9 @@ export default function FutureDetail({ code, name, onBack }) {
     return () => { stop = true; };
   }, [code]);
 
-  const isFuture = String(code).startsWith('hf_');
-  const sym = String(code).replace(/^(hf_|us)/i, '').toUpperCase();
+  const isInnerFuture = String(code).startsWith('nf_');
+  const isFuture = isInnerFuture || String(code).startsWith('hf_');
+  const sym = String(code).replace(/^(nf_|hf_|us)/i, '').toUpperCase();
   // bars: [day, open, close, high, low, volume]
   const high = q?.high ?? (last ? last[3] : null);
   const low = q?.low ?? (last ? last[4] : null);
@@ -81,9 +98,13 @@ export default function FutureDetail({ code, name, onBack }) {
       {q && (
         <div className="cards">
           <div className="card"><div className="k">最高 / 最低</div><div className="v"><span className="up">{fmtPrice(high)}</span> / <span className="down">{fmtPrice(low)}</span></div></div>
-          <div className="card"><div className="k">昨收</div><div className="v small-v">{fmtPrice(prevClose)}</div><div className="note">涨跌 {fmtPrice(q.change)}</div></div>
-          <div className="card"><div className="k">行情时间</div><div className="v small-v">{q.time || '-'}</div><div className="note">{q.date || (last ? last[0] : '')}</div></div>
-          <div className="card"><div className="k">品种</div><div className="v small-v">{isFuture ? '外盘期货' : '美股指数'}</div><div className="note">{isFuture ? 'CME 连续合约' : '现货指数'}</div></div>
+          <div className="card"><div className="k">{isInnerFuture ? '昨结算价' : '昨收'}</div><div className="v small-v">{fmtPrice(prevClose)}</div><div className="note">涨跌 {fmtPrice(q.change)}</div></div>
+          {q.limitUp ? (
+            <div className="card"><div className="k">涨停 / 跌停价</div><div className="v small-v"><span className="up">{fmtPrice(q.limitUp)}</span> / <span className="down">{fmtPrice(q.limitDown)}</span></div><div className="note">持仓 {q.oi ? q.oi.toLocaleString() + ' 手' : '—'}</div></div>
+          ) : (
+            <div className="card"><div className="k">行情时间</div><div className="v small-v">{q.time || '-'}</div><div className="note">{q.date || (last ? last[0] : '')}</div></div>
+          )}
+          <div className="card"><div className="k">品种</div><div className="v small-v">{isInnerFuture ? '国内期货主连' : isFuture ? '外盘期货' : '美股指数'}</div><div className="note">{isInnerFuture ? `${q.date || ''} ${q.time || ''}` : isFuture ? '国际连续合约' : '现货指数'}</div></div>
         </div>
       )}
 

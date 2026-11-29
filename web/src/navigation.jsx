@@ -41,6 +41,7 @@ const SealTrendPanel = lazy(() => import('./components/SealTrendPanel.jsx'));
 const WhalePage = lazy(() => import('./components/WhalePage.jsx'));
 const CopyTradePage = lazy(() => import('./components/CopyTradePage.jsx'));
 const EqnNewsPage = lazy(() => import('./components/EqnNewsPage.jsx'));
+const CrossMarketPage = lazy(() => import('./components/CrossMarketPage.jsx'));
 
 // ---------- 完整模式：5 大清晰分组，涵盖全部功能 ----------
 export const MENU_CLASSIC = [
@@ -76,6 +77,7 @@ export const MENU_CLASSIC = [
       { key: 'sectors', label: '板块轮动', comp: SectorsPage },
       { key: 'fflow', label: '主力资金流', comp: FflowPage },
       { key: 'natetf', label: '国家队ETF', comp: NatEtfBoard },
+      { key: 'crossmarket', label: '期指与币圈对标', comp: CrossMarketPage },
       { key: 'futupos', label: '机构多空', comp: FutuPosPage },
       { key: 'liquidity', label: '杠杆与流动性', comp: LiquidityPage },
       { key: 'sealtrend', label: '封单趋势', comp: SealTrendPanel },
@@ -172,6 +174,7 @@ export const PAGES = [
       { key: 'sectors', label: '🧭 板块轮动', comp: SectorsPage, alias: 'sectors' },
       { key: 'fflow', label: '💸 主力资金', comp: FflowPage, alias: 'fflow' },
       { key: 'natetf', label: '🛡 国家队ETF', comp: NatEtfBoard, alias: 'natetf' },
+      { key: 'crossmarket', label: '📡 期指与对标', comp: CrossMarketPage, alias: 'crossmarket' },
       { key: 'futupos', label: '🏦 机构多空', comp: FutuPosPage, alias: 'futupos' },
       { key: 'liquidity', label: '💧 杠杆流动性', comp: LiquidityPage, alias: 'liquidity' },
       { key: 'sealtrend', label: '📈 封单趋势', comp: SealTrendPanel, alias: 'sealtrend' },

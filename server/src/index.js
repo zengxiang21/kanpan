@@ -21,6 +21,7 @@ import { buildCovPicks } from './covpick.js';
 import { buildLofmon } from './lofmon.js';
 import { buildNasdaqSignal } from './nasdaq.js';
 import { buildUsDark } from './usdark.js';
+import { buildCrossMarket } from './crossmarket.js';
 import { computeCyq, computeStockGene, dynamicSealThreshold, buildBullBearCase } from './stockgene.js';
 import { getFflowDay, getFflowRank, getMarginTrend } from './fflow.js';
 import { buildSignalRoi } from './signalroi.js';
@@ -222,6 +223,10 @@ app.get('/api/nasdaq', async (req, res) => {
 // 外盘暗盘与 7×24 夜盘实时雷达（2026-11-22 新增：纳指/英伟达/AI算力/存储 7×24 暗盘实时涨跌 + 跌幅收复率）
 app.get('/api/usdark', async (req, res) => {
   try { res.json(await buildUsDark(req.query.force === '1')); } catch (e) { res.status(502).json({ error: e.message }); }
+});
+
+app.get('/api/crossmarket', async (req, res) => {
+  try { res.json(await buildCrossMarket(req.query.force === '1')); } catch (e) { res.status(502).json({ error: e.message }); }
 });
 
 // 个股 CYQ 筹码分布 + 160日历史涨停股性记忆 + 多空红蓝对抗排雷（2026-11-23 借鉴 GitHub 开源游资项目新增）
