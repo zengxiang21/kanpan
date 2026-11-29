@@ -91,6 +91,25 @@ const CRYPTO_PROXIES = [
   { listKey: 'gb_kweb', market: '美股中概', code: 'KWEB', name: '中概互联ETF', mapTo: '对应 A股/港股 513050 中概互联' },
 ];
 
+// 币圈 7×24 股指永续（USDT/USDC）：美国 / 韩国 / 亚太 —— 周末与盘前领先定价，大A开盘常跟随
+const CRYPTO_INDEX_SPECS = [
+  // 韩国（亚太科技/半导体先行，A股开盘高度联动）
+  { id: 'EWY', region: '🇰🇷 韩国', name: '韩国ETF永续(EWY)', gateKey: 'EWY_USDT', hlKey: 'EWY', etfCode: '588200', etfName: '科创芯片ETF', aMap: '亚太成长/半导体总风向 · 大A常跟韩国强弱' },
+  { id: 'KR200', region: '🇰🇷 韩国', name: '韩国KOSPI200永续', gateKey: null, hlKey: 'KR200', etfCode: '512100', etfName: '中证1000ETF', aMap: '韩国大盘200指数 · 亚太权益风险情绪锚' },
+  { id: 'KORU', region: '🇰🇷 韩国', name: '3倍做多韩国(KORU)', gateKey: null, hlKey: 'KORU', etfCode: '588200', etfName: '科创芯片ETF', aMap: '韩国3倍杠杆放大器 · 暴涨暴跌看亚太情绪' },
+  { id: 'SKHX', region: '🇰🇷 韩国', name: 'SK海力士永续(HBM)', gateKey: null, hlKey: 'SKHX', etfCode: '512480', etfName: '半导体ETF', aMap: '全球存储/HBM核心锚 · 映射A股存储与半导体' },
+  { id: 'SMSN', region: '🇰🇷 韩国', name: '三星电子永续', gateKey: null, hlKey: 'SMSN', etfCode: '512480', etfName: '半导体ETF', aMap: '韩国最大权重 · 存储芯片/消费电子风向' },
+  // 美国（全球权益/科技总锚）
+  { id: 'NAS100', region: '🇺🇸 美国', name: '纳指100永续(US100)', gateKey: 'NAS100_USDT', hlKey: 'XYZ100', etfCode: '513100', etfName: '纳指ETF', aMap: '纳指100 7×24 实时定价 · A股科技/算力总锚' },
+  { id: 'QQQ', region: '🇺🇸 美国', name: '纳指QQQ永续(USDT)', gateKey: 'QQQ_USDT', hlKey: null, etfCode: '515050', etfName: '5G通信ETF', aMap: 'Gate USDT高流动性纳指代理 · 科技成长风向' },
+  { id: 'SP500', region: '🇺🇸 美国', name: '标普500永续(US500)', gateKey: 'SPY_USDT', hlKey: 'SP500', etfCode: '513500', etfName: '标普500ETF', aMap: '标普500 7×24 · 全球外资权益总风险偏好' },
+  { id: 'SOXL', region: '🇺🇸 美国', name: '3倍半导体永续(SOXL)', gateKey: 'SOXL_USDT', hlKey: 'SOXL', etfCode: '588200', etfName: '科创芯片ETF', aMap: '日成交过亿美元 · 直指A股半导体/科创芯片弹性' },
+  { id: 'TQQQ', region: '🇺🇸 美国', name: '3倍纳指永续(TQQQ)', gateKey: 'TQQQX_USDT', hlKey: 'TQQQ', etfCode: '588000', etfName: '科创50ETF', aMap: '美股科技3倍弹性温度计 · 对应科创50成长' },
+  // 亚太对照（日本 / 香港）
+  { id: 'JP225', region: '🇯🇵 日本', name: '日经225永续(JP225)', gateKey: null, hlKey: 'JP225', etfCode: '510300', etfName: '沪深300ETF', aMap: '亚太外资资金流向对照' },
+  { id: 'HK50', region: '🇭🇰 港股', name: '恒生50永续(HK50)', gateKey: 'HK50_USDT', hlKey: null, etfCode: '513130', etfName: '恒生科技ETF', aMap: '港股7×24先行代理 · 映射恒生科技与中概' },
+];
+
 const r2 = (v) => (Number.isFinite(v) ? +v.toFixed(2) : null);
 const r3 = (v) => (Number.isFinite(v) ? +v.toFixed(3) : null);
 
@@ -400,6 +419,410 @@ function enrichIndexFuture(item, spot) {
   };
 }
 
+/** 拉取币圈 7×24 股指永续（Hyperliquid xyz + Gate USDT 永续，优先取成交额更深/有报价的合约） */
+async function fetchCryptoIndexPerps() {
+  const [hlRes, gateRes] = await Promise.all([
+    fetch('https://api.hyperliquid.xyz/info', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'User-Agent': 'Mozilla/5.0' },
+      body: JSON.stringify({ type: 'metaAndAssetCtxs', dex: 'xyz' }),
+      signal: AbortSignal.timeout(5500),
+    }).then((r) => (r.ok ? r.json() : null)).catch(() => null),
+    fetch('https://api.gateio.ws/api/v4/futures/usdt/tickers', {
+      headers: { 'User-Agent': 'Mozilla/5.0' },
+      signal: AbortSignal.timeout(5500),
+    }).then((r) => (r.ok ? r.json() : null)).catch(() => null),
+  ]);
+
+  const hlMap = new Map();
+  if (hlRes) {
+    const u = hlRes?.[0]?.universe || [];
+    const ctx = hlRes?.[1] || [];
+    for (let i = 0; i < u.length; i++) {
+      const raw = String(u[i]?.name || '');
+      const sym = (raw.includes(':') ? raw.split(':')[1] : raw).toUpperCase();
+      const c = ctx[i] || {};
+      const mark = parseFloat(c.markPx || c.midPx || c.oraclePx);
+      const prev = parseFloat(c.prevDayPx);
+      const vlm = parseFloat(c.dayNtlVlm || 0);
+      if (mark > 0) {
+        const pct = prev > 0 ? +(((mark - prev) / prev) * 100).toFixed(2) : 0;
+        hlMap.set(sym, { price: mark, pct, vlmUsd: Math.round(vlm), src: 'HL·USDC永续', contract: `xyz:${sym}` });
+      }
+    }
+  }
+
+  const gateMap = new Map();
+  if (Array.isArray(gateRes)) {
+    for (const g of gateRes) {
+      const c = String(g?.contract || '').toUpperCase();
+      const mark = parseFloat(g.last || g.mark_price);
+      const pct = parseFloat(g.change_percentage);
+      const vlm = parseFloat(g.volume_24h_settle || g.volume_24h_quote || 0);
+      if (c && mark > 0) {
+        gateMap.set(c, { price: mark, pct: Number.isFinite(pct) ? +pct.toFixed(2) : 0, vlmUsd: Math.round(vlm), src: 'Gate·USDT永续', contract: c });
+      }
+    }
+  }
+
+  const rows = [];
+  for (const spec of CRYPTO_INDEX_SPECS) {
+    const g = spec.gateKey ? gateMap.get(spec.gateKey) : null;
+    const h = spec.hlKey ? hlMap.get(spec.hlKey) : null;
+    // 优先取成交额更深者（若均有效则保留主源 + 备注双源）
+    let picked = null;
+    if (g && h) picked = (g.vlmUsd || 0) >= (h.vlmUsd || 0) ? g : h;
+    else picked = g || h;
+    if (!picked) continue;
+    rows.push({
+      id: spec.id,
+      region: spec.region,
+      name: spec.name,
+      contract: picked.contract,
+      source: picked.src,
+      price: picked.price >= 100 ? +picked.price.toFixed(2) : +picked.price.toFixed(3),
+      pct: picked.pct,
+      vlmWanUsd: +(picked.vlmUsd / 1e4).toFixed(1), // 万美元
+      etfCode: spec.etfCode,
+      etfName: spec.etfName,
+      aMap: spec.aMap,
+      altPrice: g && h ? (picked === g ? h.price : g.price) : null,
+      altPct: g && h ? (picked === g ? h.pct : g.pct) : null,
+      altSrc: g && h ? (picked === g ? h.src : g.src) : null,
+    });
+  }
+  return rows;
+}
+
+/**
+ * 统一期货/外盘/大宗/币圈股指USDT异动识别 → 直接输出「第一时间对标买啥(ETF)」结构化清单
+ */
+function buildAnomalyEtfPlan({ indexFutures = [], bondFutures = [], globalFutures = [], commodities = [], cryptoCoins = [], cryptoIndices = [] }) {
+  const picks = [];
+  const pushPick = (p) => picks.push(p);
+
+  // 1) 国内四大股指期货（最高优先级：盘中提前涨跌停 / 抢跑现货）
+  for (const f of indexFutures) {
+    const leadTxt = f.leadPct != null ? `领先现货 ${f.leadPct >= 0 ? '+' : ''}${f.leadPct}%` : '';
+    if (f.isLimitUp) {
+      pushPick({
+        priority: 0,
+        dir: 'buy',
+        dirLabel: '🔥 强催化买入',
+        trigger: `${f.short}(${f.name}) 封死涨停 +${f.pct}%${f.sealLots ? ` · 封单${f.sealLots}手` : ''}${leadTxt ? ` · ${leadTxt}` : ''}`,
+        triggerCode: f.code,
+        etfCode: f.etfCode,
+        etfName: f.etfName,
+        extraEtfs: f.short === 'IM' ? [{ code: '588000', name: '科创50ETF' }] : [],
+        how: `午后/盘中回踩分时均价线可直接买入 ${f.etfName}(${f.etfCode})，吃期指逼空后的现货补涨`,
+      });
+    } else if (f.isNearLimitUp) {
+      pushPick({
+        priority: 1,
+        dir: 'buy',
+        dirLabel: '🚀 逼近涨停跟进',
+        trigger: `${f.short}(${f.name}) 逼近涨停 +${f.pct}%${leadTxt ? ` · ${leadTxt}` : ''}`,
+        triggerCode: f.code,
+        etfCode: f.etfCode,
+        etfName: f.etfName,
+        extraEtfs: [],
+        how: `多头抢筹极强，优先低吸/顺势介入 ${f.etfName}(${f.etfCode})`,
+      });
+    } else if (f.isLimitDown || f.isNearLimitDown) {
+      pushPick({
+        priority: 0,
+        dir: 'avoid',
+        dirLabel: '🚨 极度避险/禁抄底',
+        trigger: `${f.short}(${f.name}) ${f.isLimitDown ? '封死跌停' : '逼近跌停'} ${f.pct}%`,
+        triggerCode: f.code,
+        etfCode: f.etfCode,
+        etfName: f.etfName,
+        extraEtfs: [{ code: '511260', name: '十年国债ETF' }, { code: '518880', name: '黄金ETF' }],
+        how: `严禁抄底 ${f.etfName}(${f.etfCode})，防守资金切向国债/黄金避险`,
+      });
+    } else if ((f.leadPct != null && f.leadPct >= 1.2 && f.pct >= 1.5) || f.pct >= 2.5) {
+      pushPick({
+        priority: 2,
+        dir: 'buy',
+        dirLabel: '⚡ 期指抢跑买点',
+        trigger: `${f.short}(${f.name}) +${f.pct}%${leadTxt ? ` · ${leadTxt}` : ''}`,
+        triggerCode: f.code,
+        etfCode: f.etfCode,
+        etfName: f.etfName,
+        extraEtfs: [],
+        how: `期货显著强于现货，回踩不破分时均线可关注 ${f.etfName}(${f.etfCode}) 补涨`,
+      });
+    } else if ((f.leadPct != null && f.leadPct <= -1.2 && f.pct <= -1.2) || f.pct <= -2.5) {
+      pushPick({
+        priority: 2,
+        dir: 'avoid',
+        dirLabel: '⚠️ 期货领跌避坑',
+        trigger: `${f.short}(${f.name}) ${f.pct}%${leadTxt ? ` · ${leadTxt}` : ''}`,
+        triggerCode: f.code,
+        etfCode: f.etfCode,
+        etfName: f.etfName,
+        extraEtfs: [],
+        how: `期货走弱贴水扩大，暂不追买 ${f.etfName}(${f.etfCode})`,
+      });
+    }
+  }
+
+  // 2) 30Y 国债期货股债跷跷板
+  const tl = bondFutures.find((b) => b.short === 'TL');
+  if (tl && tl.pct <= -0.5) {
+    pushPick({
+      priority: 3,
+      dir: 'buy',
+      dirLabel: '🔄 股债跷跷板偏多',
+      trigger: `30年国债期货(TL0) 急跌 ${tl.pct}%（资金流出债市冲向股市）`,
+      triggerCode: tl.code,
+      etfCode: '512000',
+      etfName: '券商ETF',
+      extraEtfs: [{ code: '510300', name: '沪深300ETF' }],
+      how: `长债放量下挫常对应股市情绪升温，关注券商/宽基 ETF 进攻机会`,
+    });
+  } else if (tl && tl.pct >= 0.55) {
+    pushPick({
+      priority: 3,
+      dir: 'defend',
+      dirLabel: '🛡 避险资金入债',
+      trigger: `30年国债期货(TL0) 大涨 +${tl.pct}%`,
+      triggerCode: tl.code,
+      etfCode: '511090',
+      etfName: '30年国债ETF',
+      extraEtfs: [{ code: '511260', name: '十年国债ETF' }],
+      how: `资金避险偏好升温，权益控仓，长债 ETF 偏强`,
+    });
+  }
+
+  // 3) 境外股指期货（A50 / 恒指 / 纳指）
+  const gBy = (s) => globalFutures.find((g) => g.sym === s);
+  const a50 = gBy('CHA50CFD');
+  if (a50 && Math.abs(a50.pct) >= 1.5) {
+    pushPick({
+      priority: 3,
+      dir: a50.pct > 0 ? 'buy' : 'avoid',
+      dirLabel: a50.pct > 0 ? '🌏 A50抢跑偏多' : '🌏 A50走弱避险',
+      trigger: `富时中国A50 ${a50.pct > 0 ? '+' : ''}${a50.pct}%`,
+      triggerCode: a50.code,
+      etfCode: '510300',
+      etfName: '沪深300ETF',
+      extraEtfs: [{ code: '510050', name: '上证50ETF' }],
+      how: a50.pct > 0 ? '外资定价走强，早盘/盘中关注 沪深300ETF(510300) 权重带动' : 'A50 显著承压，谨防蓝筹权重低开拖累',
+    });
+  }
+  const hsi = gBy('HSI');
+  if (hsi && Math.abs(hsi.pct) >= 2.0) {
+    pushPick({
+      priority: 3,
+      dir: hsi.pct > 0 ? 'buy' : 'avoid',
+      dirLabel: hsi.pct > 0 ? '🇭🇰 恒指期指急涨' : '🇭🇰 恒指期指急跌',
+      trigger: `恒生指数期货 ${hsi.pct > 0 ? '+' : ''}${hsi.pct}%`,
+      triggerCode: hsi.code,
+      etfCode: '513130',
+      etfName: '恒生科技ETF',
+      extraEtfs: [{ code: '513050', name: '中概互联ETF' }],
+      how: hsi.pct > 0 ? '港股外资强共振，关注 T+0 恒生科技ETF(513130) 顺势机会' : '恒指承压，港股/中概类 ETF 暂避锋芒',
+    });
+  }
+  const nq = gBy('NQ');
+  if (nq && Math.abs(nq.pct) >= 1.5) {
+    pushPick({
+      priority: 3,
+      dir: nq.pct > 0 ? 'buy' : 'avoid',
+      dirLabel: nq.pct > 0 ? '🇺🇸 纳指期指大涨' : '🇺🇸 纳指期指大跌',
+      trigger: `纳斯达克期货 ${nq.pct > 0 ? '+' : ''}${nq.pct}%`,
+      triggerCode: nq.code,
+      etfCode: '588200',
+      etfName: '科创芯片ETF',
+      extraEtfs: [{ code: '515050', name: '5G通信ETF' }, { code: '513100', name: '纳指ETF(须看溢价≤3%)' }],
+      how: nq.pct > 0 ? '海外科技强催化：A股算力/芯片 ETF 迎情绪映射（纳指ETF 若溢价>3% 勿硬追）' : '纳指大幅走弱，A股算力/科技高位股谨防早盘承压',
+    });
+  }
+
+  // 4) 大宗商品期货（贵金属 / 有色 / 碳酸锂 / 原油）
+  const cBy = (s) => commodities.find((c) => c.sym === s);
+  const au = cBy('AU0') || gBy('GC');
+  if (au && au.pct >= 1.8) {
+    pushPick({
+      priority: 4,
+      dir: 'buy',
+      dirLabel: '🥇 黄金期货突破',
+      trigger: `${au.name} 大涨 +${au.pct}%`,
+      triggerCode: au.code,
+      etfCode: '518880',
+      etfName: '黄金ETF',
+      extraEtfs: [],
+      how: '金价强势拉升，回踩分时均线关注 黄金ETF(518880)',
+    });
+  }
+  const cu = cBy('CU0') || gBy('HG');
+  if (cu && cu.pct >= 2.0) {
+    pushPick({
+      priority: 4,
+      dir: 'buy',
+      dirLabel: '🥉 铜期货大涨',
+      trigger: `${cu.name} 大涨 +${cu.pct}%`,
+      triggerCode: cu.code,
+      etfCode: '512400',
+      etfName: '有色金属ETF',
+      extraEtfs: [],
+      how: '周期资源催化，关注 有色金属ETF(512400)',
+    });
+  }
+  const lc = cBy('LC0');
+  if (lc && lc.pct >= 3.0) {
+    pushPick({
+      priority: 4,
+      dir: 'buy',
+      dirLabel: '🔋 碳酸锂期货急涨',
+      trigger: `碳酸锂连续(LC0) 大涨 +${lc.pct}%`,
+      triggerCode: lc.code,
+      etfCode: '159755',
+      etfName: '电池ETF',
+      extraEtfs: [{ code: '515030', name: '新能源车ETF' }],
+      how: '上游锂价异动催化新能源链，关注 电池ETF(159755) / 新能源车ETF(515030)',
+    });
+  }
+  const oil = cBy('SC0') || gBy('CL');
+  if (oil && oil.pct >= 3.0) {
+    pushPick({
+      priority: 4,
+      dir: 'buy',
+      dirLabel: '🛢 原油期货急涨',
+      trigger: `${oil.name} 大涨 +${oil.pct}%`,
+      triggerCode: oil.code,
+      etfCode: '159870',
+      etfName: '化工ETF',
+      extraEtfs: [{ code: '501018', name: '南方原油' }],
+      how: '油价急拉催化油气化工链，关注 化工ETF(159870) / 南方原油(501018)',
+    });
+  }
+
+  // 5) 币圈 7×24 股指永续（韩国 / 美国 —— 周末与盘前领先，大A常跟随）
+  const ciBy = (id) => cryptoIndices.find((x) => x.id === id);
+  const krEwy = ciBy('EWY');
+  const kr200 = ciBy('KR200');
+  const krSkhx = ciBy('SKHX');
+  const krSignalPct = krEwy?.pct ?? kr200?.pct ?? null;
+  if (krSignalPct != null && Math.abs(krSignalPct) >= 2.0) {
+    const up = krSignalPct > 0;
+    const detail = [
+      krEwy ? `EWY ${krEwy.pct > 0 ? '+' : ''}${krEwy.pct}%` : null,
+      kr200 ? `KR200 ${kr200.pct > 0 ? '+' : ''}${kr200.pct}%` : null,
+      krSkhx ? `海力士 ${krSkhx.pct > 0 ? '+' : ''}${krSkhx.pct}%` : null,
+    ].filter(Boolean).join(' · ');
+    pushPick({
+      priority: 2,
+      dir: up ? 'buy' : 'avoid',
+      dirLabel: up ? '🇰🇷 韩国币圈股指大涨' : '🇰🇷 韩国币圈股指大跌',
+      trigger: `7×24韩国股指永续(${detail})`,
+      triggerCode: 'EWY',
+      etfCode: '588200',
+      etfName: '科创芯片ETF',
+      extraEtfs: [{ code: '512480', name: '半导体ETF' }, { code: '512100', name: '中证1000ETF' }],
+      how: up
+        ? '韩国股指+存储芯片7×24领涨，大A亚太科技/半导体常跟随高开走强，重点看 科创芯片ETF(588200) / 半导体ETF(512480)'
+        : '韩国股指永续明显走弱，谨防大A亚太半导体与科技成长开盘承压',
+    });
+  }
+
+  const usSoxl = ciBy('SOXL');
+  const usQqq = ciBy('QQQ') || ciBy('NAS100');
+  const usNdx = ciBy('NAS100');
+  if ((usSoxl && Math.abs(usSoxl.pct) >= 4.0) || (usQqq && Math.abs(usQqq.pct) >= 1.3)) {
+    const up = usSoxl && Math.abs(usSoxl.pct) >= 4.0 ? usSoxl.pct > 0 : usQqq.pct > 0;
+    const detail = [
+      usNdx ? `纳指100 ${usNdx.pct > 0 ? '+' : ''}${usNdx.pct}%` : null,
+      usQqq && usQqq !== usNdx ? `QQQ ${usQqq.pct > 0 ? '+' : ''}${usQqq.pct}%` : null,
+      usSoxl ? `3x半导体SOXL ${usSoxl.pct > 0 ? '+' : ''}${usSoxl.pct}%` : null,
+    ].filter(Boolean).join(' · ');
+    pushPick({
+      priority: 2,
+      dir: up ? 'buy' : 'avoid',
+      dirLabel: up ? '🇺🇸 美国币圈股指大涨' : '🇺🇸 美国币圈股指大跌',
+      trigger: `7×24美国股指USDT(${detail})`,
+      triggerCode: 'NAS100',
+      etfCode: '588200',
+      etfName: '科创芯片ETF',
+      extraEtfs: [{ code: '515050', name: '5G通信ETF' }, { code: '513100', name: '纳指ETF(溢价≤3%)' }],
+      how: up
+        ? '美股科技/半导体7×24暗盘走强，优先看A股无溢价映射 科创芯片ETF(588200) / 5G通信ETF(515050)（纳指ETF溢价>3%勿追）'
+        : '美国币圈股指暗盘大跌，次日A股算力/芯片高位品种严防低开核按钮',
+    });
+  }
+
+  // 6) 币圈 7×24 主流币极端风险偏好
+  const btc = cryptoCoins.find((c) => c.sym === 'BTC');
+  if (btc && Math.abs(btc.pct24h) >= 4.0) {
+    pushPick({
+      priority: 4,
+      dir: btc.pct24h > 0 ? 'buy' : 'avoid',
+      dirLabel: btc.pct24h > 0 ? '🪙 BTC放量急拉' : '🪙 BTC放量急跌',
+      trigger: `BTC 24h ${btc.pct24h > 0 ? '+' : ''}${btc.pct24h}% ($${btc.price})`,
+      triggerCode: 'BTC',
+      etfCode: '588000',
+      etfName: '科创50ETF',
+      extraEtfs: [{ code: '513100', name: '纳指ETF' }],
+      how: btc.pct24h > 0 ? '全球风险偏好快速升温（港股看 03042.HK，A股利好高弹性科技成长）' : '全球高Beta风险资产退潮，次日开盘警惕科技成长承压',
+    });
+  }
+
+  picks.sort((a, b) => a.priority - b.priority);
+
+  // 按 ETF 去重汇总一份「优先关注 ETF 快捷按钮清单」
+  const buyBtns = [];
+  const avoidBtns = [];
+  const seenBuy = new Set();
+  const seenAvoid = new Set();
+  for (const p of picks) {
+    if (p.dir === 'buy' || p.dir === 'defend') {
+      if (p.etfCode && !seenBuy.has(p.etfCode)) {
+        seenBuy.add(p.etfCode);
+        buyBtns.push({ code: p.etfCode, name: p.etfName, reason: p.dirLabel, priority: p.priority });
+      }
+    } else if (p.dir === 'avoid') {
+      if (p.etfCode && !seenAvoid.has(p.etfCode)) {
+        seenAvoid.add(p.etfCode);
+        avoidBtns.push({ code: p.etfCode, name: p.etfName, reason: p.dirLabel, priority: p.priority });
+      }
+    }
+  }
+
+  const topBuy = picks.filter((p) => p.dir === 'buy');
+  const topAvoid = picks.filter((p) => p.dir === 'avoid');
+  let conclusionStatus = 'calm'; // hot_buy | buy | avoid | mixed | calm
+  let conclusionTitle = '当前无极端期货异动，按常规节奏盯盘即可';
+  let conclusionSummary = '四大股指期货、外盘期货与大宗商品均在常规波动范围内，暂无强抢跑信号。';
+
+  if (topBuy.length && !topAvoid.length) {
+    const isUrgent = topBuy.some((x) => x.priority <= 1);
+    conclusionStatus = isUrgent ? 'hot_buy' : 'buy';
+    conclusionTitle = isUrgent
+      ? `🚨 期货重大异动（${topBuy.length}项）→ 第一时间优先买：${buyBtns.slice(0, 3).map((b) => `${b.name}(${b.code})`).join('、')}`
+      : `⚡ 期货抢跑/异动（${topBuy.length}项）→ 重点关注：${buyBtns.slice(0, 3).map((b) => `${b.name}(${b.code})`).join('、')}`;
+    conclusionSummary = topBuy[0].how;
+  } else if (topAvoid.length && !topBuy.length) {
+    conclusionStatus = 'avoid';
+    conclusionTitle = `🛑 期货走弱/避险预警（${topAvoid.length}项）→ 管住手避开：${avoidBtns.slice(0, 3).map((b) => `${b.name}(${b.code})`).join('、')}`;
+    conclusionSummary = topAvoid[0].how;
+  } else if (topBuy.length && topAvoid.length) {
+    conclusionStatus = 'mixed';
+    conclusionTitle = `⚖️ 期货分化异动 → 偏多看 ${buyBtns.slice(0, 2).map((b) => `${b.name}(${b.code})`).join('、')} ｜ 避开 ${avoidBtns.slice(0, 2).map((b) => `${b.name}(${b.code})`).join('、')}`;
+    conclusionSummary = `${topBuy[0].trigger}；同时注意 ${topAvoid[0].trigger}`;
+  }
+
+  return {
+    status: conclusionStatus,
+    title: conclusionTitle,
+    summary: conclusionSummary,
+    picks,
+    buyBtns: buyBtns.slice(0, 5),
+    avoidBtns: avoidBtns.slice(0, 4),
+    hasAnomaly: picks.length > 0,
+  };
+}
+
 let cache = { at: 0, data: null };
 let stripCache = { at: 0, data: null };
 
@@ -412,11 +835,13 @@ export async function fetchFuturesStrip(force = false) {
     const list = [
       ...CFFEX_INDEX.map((x) => x.code),
       ...CFFEX_INDEX.map((x) => x.spotSym),
-      'nf_TL0', 'hf_CHA50CFD', 'hf_NQ',
+      'nf_TL0', 'nf_AU0', 'nf_CU0', 'nf_LC0', 'nf_SC0',
+      'hf_CHA50CFD', 'hf_HSI', 'hf_NQ', 'hf_GC', 'hf_CL',
     ].join(',');
-    const [txt, cryptoRows] = await Promise.all([
+    const [txt, cryptoRows, cryptoIndices] = await Promise.all([
       fetchGBK(`https://hq.sinajs.cn/list=${list}`, HEADERS_SINA, 5000),
       fetchCryptoHL(),
+      fetchCryptoIndexPerps(),
     ]);
     const rawMap = new Map();
     for (const m of txt.matchAll(/hq_str_([a-zA-Z0-9_]+)="([^"]*)"/g)) {
@@ -431,9 +856,30 @@ export async function fetchFuturesStrip(force = false) {
     }).filter(Boolean);
 
     const tl = parseCffex(rawMap.get('nf_TL0'), CFFEX_BONDS[0]);
-    const a50 = parseGlobalFuture(rawMap.get('hf_CHA50CFD'), GLOBAL_LEADERS[0]);
-    const nq = parseGlobalFuture(rawMap.get('hf_NQ'), GLOBAL_LEADERS[2]);
+    const globalList = GLOBAL_LEADERS
+      .filter((g) => ['CHA50CFD', 'HSI', 'NQ', 'GC', 'CL'].includes(g.sym))
+      .map((g) => parseGlobalFuture(rawMap.get(g.code), g))
+      .filter(Boolean);
+    const commList = DOMESTIC_COMMODITIES
+      .filter((c) => ['AU0', 'CU0', 'LC0', 'SC0'].includes(c.sym))
+      .map((c) => parseCommodity(rawMap.get(c.code), c))
+      .filter(Boolean);
+
+    const a50 = globalList.find((g) => g.sym === 'CHA50CFD');
+    const nq = globalList.find((g) => g.sym === 'NQ');
     const btc = cryptoRows.find((c) => c.sym === 'BTC') || null;
+    const ciUs = cryptoIndices.find((x) => x.id === 'NAS100') || cryptoIndices.find((x) => x.id === 'QQQ') || null;
+    const ciKr = cryptoIndices.find((x) => x.id === 'EWY') || cryptoIndices.find((x) => x.id === 'KR200') || null;
+    const ciSoxl = cryptoIndices.find((x) => x.id === 'SOXL') || null;
+
+    const etfPlan = buildAnomalyEtfPlan({
+      indexFutures: cffex,
+      bondFutures: tl ? [tl] : [],
+      globalFutures: globalList,
+      commodities: commList,
+      cryptoCoins: cryptoRows,
+      cryptoIndices,
+    });
 
     const out = {
       updatedAt: Date.now(),
@@ -441,7 +887,11 @@ export async function fetchFuturesStrip(force = false) {
       tl: tl ? { code: tl.code, short: 'TL30Y', name: '30年国债', price: tl.price, pct: tl.pct } : null,
       a50: a50 ? { code: a50.code, short: 'A50', name: '富时A50', price: a50.price, pct: a50.pct } : null,
       nq: nq ? { code: nq.code, short: 'NQ', name: '纳指期货', price: nq.price, pct: nq.pct } : null,
+      usPerp: ciUs ? { id: ciUs.id, short: '美股100(U)', name: ciUs.name, price: ciUs.price, pct: ciUs.pct, src: ciUs.source } : null,
+      krPerp: ciKr ? { id: ciKr.id, short: '韩股EWY(U)', name: ciKr.name, price: ciKr.price, pct: ciKr.pct, src: ciKr.source } : null,
+      soxlPerp: ciSoxl ? { id: ciSoxl.id, short: '3x芯片(U)', name: ciSoxl.name, price: ciSoxl.price, pct: ciSoxl.pct, src: ciSoxl.source } : null,
       btc: btc ? { code: 'BTC', short: 'BTC', name: '比特币', price: btc.price, pct: btc.pct24h, crowdTag: btc.crowdTag } : null,
+      etfPlan,
     };
     stripCache = { at: Date.now(), data: out };
     return out;
@@ -466,9 +916,10 @@ export async function buildCrossMarket(force = false) {
     ...CRYPTO_PROXIES.map((x) => x.listKey),
   ].join(',');
 
-  const [sinaTxt, cryptoCoins] = await Promise.all([
+  const [sinaTxt, cryptoCoins, cryptoIndices] = await Promise.all([
     fetchGBK(`https://hq.sinajs.cn/list=${sinaList}`, HEADERS_SINA, 6500).catch(() => ''),
     fetchCryptoHL(),
+    fetchCryptoIndexPerps(),
   ]);
 
   const rawMap = new Map();
@@ -572,17 +1023,32 @@ export async function buildCrossMarket(force = false) {
 
   const tl = bondFutures.find((b) => b.short === 'TL');
   const a50 = globalFutures.find((g) => g.sym === 'CHA50CFD');
+  const ciUs = cryptoIndices.find((x) => x.id === 'NAS100') || cryptoIndices.find((x) => x.id === 'QQQ') || null;
+  const ciKr = cryptoIndices.find((x) => x.id === 'EWY') || cryptoIndices.find((x) => x.id === 'KR200') || null;
+  const ciSoxl = cryptoIndices.find((x) => x.id === 'SOXL') || null;
+  const etfPlan = buildAnomalyEtfPlan({
+    indexFutures,
+    bondFutures,
+    globalFutures,
+    commodities,
+    cryptoCoins,
+    cryptoIndices,
+  });
   const headline = alerts[0]
     ? `${alerts[0].title} —— ${alerts[0].action}`
-    : `期指与外盘运行平稳${im ? `（IM ${im.pct > 0 ? '+' : ''}${im.pct}%` : ''}${ih ? ` · IH ${ih.pct > 0 ? '+' : ''}${ih.pct}%` : ''}${a50 ? ` · A50 ${a50.pct > 0 ? '+' : ''}${a50.pct}%` : ''}${btc ? ` · BTC ${btc.pct24h > 0 ? '+' : ''}${btc.pct24h}%` : ''}），暂无极端抢跑/涨停异动。`;
+    : (etfPlan.hasAnomaly
+      ? `${etfPlan.title} —— ${etfPlan.summary}`
+      : `期指与外盘运行平稳${im ? `（IM ${im.pct > 0 ? '+' : ''}${im.pct}%` : ''}${ih ? ` · IH ${ih.pct > 0 ? '+' : ''}${ih.pct}%` : ''}${ciKr ? ` · 韩国EWY ${ciKr.pct > 0 ? '+' : ''}${ciKr.pct}%` : ''}${ciUs ? ` · 美股100 ${ciUs.pct > 0 ? '+' : ''}${ciUs.pct}%` : ''}${btc ? ` · BTC ${btc.pct24h > 0 ? '+' : ''}${btc.pct24h}%` : ''}），暂无极端抢跑/涨停异动。`);
 
   const out = {
     updatedAt: Date.now(),
     headline,
+    etfPlan,
     alerts,
     styleSpread,
     indexFutures,
     bondFutures,
+    cryptoIndices,
     globalFutures,
     fxCnh,
     commodities,
@@ -592,7 +1058,7 @@ export async function buildCrossMarket(force = false) {
       proxies: cryptoProxies,
     },
     tlNote: tl?.equityHint || null,
-    note: 'A股期指按中金所标准「昨结算价」计算涨跌幅与涨跌停板；期现抢跑差 = 期货涨幅 − 现货涨幅。期货盘中往往提前 5~30 分钟反映大资金方向，触及/封死涨停或抢跑 ≥+1.5% 时对对应 ETF 有显著先行参考。',
+    note: 'A股期指按中金所标准「昨结算价」计算涨跌幅与涨跌停板；币圈7×24股指永续融合 Gate USDT 永续与 Hyperliquid(xyz) 实时盘口，周末及盘前即可对照美国/韩国股指先行方向。',
   };
 
   cache = { at: Date.now(), data: out };
@@ -605,7 +1071,11 @@ export async function buildCrossMarket(force = false) {
       tl: tl ? { code: tl.code, short: 'TL30Y', name: '30年国债', price: tl.price, pct: tl.pct } : null,
       a50: a50 ? { code: a50.code, short: 'A50', name: '富时A50', price: a50.price, pct: a50.pct } : null,
       nq: (() => { const n = globalFutures.find((g) => g.sym === 'NQ'); return n ? { code: n.code, short: 'NQ', name: '纳指期货', price: n.price, pct: n.pct } : null; })(),
+      usPerp: ciUs ? { id: ciUs.id, short: '美股100(U)', name: ciUs.name, price: ciUs.price, pct: ciUs.pct, src: ciUs.source } : null,
+      krPerp: ciKr ? { id: ciKr.id, short: '韩股EWY(U)', name: ciKr.name, price: ciKr.price, pct: ciKr.pct, src: ciKr.source } : null,
+      soxlPerp: ciSoxl ? { id: ciSoxl.id, short: '3x芯片(U)', name: ciSoxl.name, price: ciSoxl.price, pct: ciSoxl.pct, src: ciSoxl.source } : null,
       btc: btc ? { code: 'BTC', short: 'BTC', name: '比特币', price: btc.price, pct: btc.pct24h, crowdTag: btc.crowdTag } : null,
+      etfPlan,
     },
   };
   return out;

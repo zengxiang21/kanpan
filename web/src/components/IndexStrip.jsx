@@ -32,9 +32,14 @@ function IdxCard({ i, onOpen }) {
 }
 
 function FuturesStripBar({ strip, onOpenStock, onOpenPage }) {
+  const [mutedBanner, setMutedBanner] = useState(false);
   if (!strip) return null;
   const cffex = strip.cffex || [];
   if (!cffex.length && !strip.a50 && !strip.btc) return null;
+  const plan = strip.etfPlan;
+  const showBanner = !mutedBanner && plan?.hasAnomaly;
+  const isHotBuy = plan?.status === 'hot_buy' || plan?.status === 'buy';
+  const isAvoid = plan?.status === 'avoid';
 
   const chipStyle = (highlight) => ({
     display: 'inline-flex',
@@ -62,66 +67,150 @@ function FuturesStripBar({ strip, onOpenStock, onOpenPage }) {
   });
 
   return (
-    <div style={{
-      display: 'flex',
-      flexWrap: 'wrap',
-      alignItems: 'center',
-      gap: 6,
-      marginBottom: 10,
-      padding: '5px 8px',
-      borderRadius: 8,
-      background: 'rgba(255,255,255,.02)',
-      border: '1px solid var(--border)',
-    }}>
-      <span className="muted" style={{ fontSize: 11, fontWeight: 600, marginRight: 2 }}>📡 领先雷达</span>
-      {cffex.map((f) => {
-        const hl = f.isLimitUp || f.isNearLimitUp ? 'up' : (f.isLimitDown || f.isNearLimitDown ? 'down' : (f.leadPct >= 1.2 && f.pct >= 1.2 ? 'lead' : null));
-        return (
-          <span
-            key={f.code}
-            style={chipStyle(hl)}
-            title={`${f.name} · 现价 ${f.price} · 现货 ${f.spotPct != null ? fmtPct(f.spotPct) : '—'} · 抢跑差 ${f.leadPct != null ? (f.leadPct >= 0 ? '+' : '') + f.leadPct + '%' : '—'} · 点击看K线`}
-            onClick={() => onOpenStock?.(f.code, f.name)}
-          >
-            <b>{f.short}</b>
-            <span className={pctCls(f.pct)} style={{ fontWeight: 700 }}>{fmtPct(f.pct)}</span>
-            {f.isLimitUp && <span style={{ fontSize: 10, padding: '0 4px', borderRadius: 4, background: 'var(--up)', color: '#fff', fontWeight: 700 }}>🔥涨停{f.sealLots ? `·${f.sealLots}手` : ''}</span>}
-            {!f.isLimitUp && f.isNearLimitUp && <span style={{ fontSize: 10, padding: '0 4px', borderRadius: 4, background: 'rgba(239,68,68,.85)', color: '#fff', fontWeight: 700 }}>🚀逼近涨停</span>}
-            {f.isLimitDown && <span style={{ fontSize: 10, padding: '0 4px', borderRadius: 4, background: 'var(--down)', color: '#fff', fontWeight: 700 }}>💥跌停</span>}
-            {!f.isLimitUp && !f.isNearLimitUp && f.leadPct != null && f.leadPct >= 1.2 && f.pct >= 1.2 && (
-              <span style={{ fontSize: 10, color: '#f59e0b', fontWeight: 700 }}>⚡+{f.leadPct}%</span>
-            )}
+    <div style={{ marginBottom: 10 }}>
+      <div style={{
+        display: 'flex',
+        flexWrap: 'wrap',
+        alignItems: 'center',
+        gap: 6,
+        padding: '5px 8px',
+        borderRadius: showBanner ? '8px 8px 0 0' : 8,
+        background: 'rgba(255,255,255,.02)',
+        border: '1px solid var(--border)',
+      }}>
+        <span className="muted" style={{ fontSize: 11, fontWeight: 600, marginRight: 2 }}>📡 领先雷达</span>
+        {cffex.map((f) => {
+          const hl = f.isLimitUp || f.isNearLimitUp ? 'up' : (f.isLimitDown || f.isNearLimitDown ? 'down' : (f.leadPct >= 1.2 && f.pct >= 1.2 ? 'lead' : null));
+          return (
+            <span
+              key={f.code}
+              style={chipStyle(hl)}
+              title={`${f.name} · 现价 ${f.price} · 现货 ${f.spotPct != null ? fmtPct(f.spotPct) : '—'} · 抢跑差 ${f.leadPct != null ? (f.leadPct >= 0 ? '+' : '') + f.leadPct + '%' : '—'} · 点击看K线`}
+              onClick={() => onOpenStock?.(f.code, f.name)}
+            >
+              <b>{f.short}</b>
+              <span className={pctCls(f.pct)} style={{ fontWeight: 700 }}>{fmtPct(f.pct)}</span>
+              {f.isLimitUp && <span style={{ fontSize: 10, padding: '0 4px', borderRadius: 4, background: 'var(--up)', color: '#fff', fontWeight: 700 }}>🔥涨停{f.sealLots ? `·${f.sealLots}手` : ''}</span>}
+              {!f.isLimitUp && f.isNearLimitUp && <span style={{ fontSize: 10, padding: '0 4px', borderRadius: 4, background: 'rgba(239,68,68,.85)', color: '#fff', fontWeight: 700 }}>🚀逼近涨停</span>}
+              {f.isLimitDown && <span style={{ fontSize: 10, padding: '0 4px', borderRadius: 4, background: 'var(--down)', color: '#fff', fontWeight: 700 }}>💥跌停</span>}
+              {!f.isLimitUp && !f.isNearLimitUp && f.leadPct != null && f.leadPct >= 1.2 && f.pct >= 1.2 && (
+                <span style={{ fontSize: 10, color: '#f59e0b', fontWeight: 700 }}>⚡+{f.leadPct}%</span>
+              )}
+            </span>
+          );
+        })}
+        {strip.a50 && (
+          <span style={chipStyle(null)} title="富时中国A50期货 · 点击看K线" onClick={() => onOpenStock?.(strip.a50.code, strip.a50.name)}>
+            <span className="muted">A50</span>
+            <b className={pctCls(strip.a50.pct)}>{fmtPct(strip.a50.pct)}</b>
           </span>
-        );
-      })}
-      {strip.a50 && (
-        <span style={chipStyle(null)} title="富时中国A50期货 · 点击看K线" onClick={() => onOpenStock?.(strip.a50.code, strip.a50.name)}>
-          <span className="muted">A50</span>
-          <b className={pctCls(strip.a50.pct)}>{fmtPct(strip.a50.pct)}</b>
-        </span>
+        )}
+        {strip.tl && (
+          <span style={chipStyle(null)} title="30年国债期货（急跌=资金冲股市）· 点击看K线" onClick={() => onOpenStock?.(strip.tl.code, strip.tl.name)}>
+            <span className="muted">30Y债</span>
+            <b className={pctCls(strip.tl.pct)}>{fmtPct(strip.tl.pct)}</b>
+          </span>
+        )}
+        {strip.krPerp && (
+          <span
+            style={chipStyle(strip.krPerp.pct >= 2 ? 'lead' : strip.krPerp.pct <= -2 ? 'down' : null)}
+            title={`${strip.krPerp.name} (${strip.krPerp.src}) · 大A常跟韩国强弱 · 点击看对标`}
+            onClick={() => onOpenPage?.('crossmarket')}
+          >
+            <span>🇰🇷韩股(U)</span>
+            <b className={pctCls(strip.krPerp.pct)}>{fmtPct(strip.krPerp.pct)}</b>
+          </span>
+        )}
+        {strip.usPerp && (
+          <span
+            style={chipStyle(strip.usPerp.pct >= 1.3 ? 'lead' : strip.usPerp.pct <= -1.3 ? 'down' : null)}
+            title={`${strip.usPerp.name} (${strip.usPerp.src}) · 7×24纳指100 · 点击看对标`}
+            onClick={() => onOpenPage?.('crossmarket')}
+          >
+            <span>🇺🇸纳指(U)</span>
+            <b className={pctCls(strip.usPerp.pct)}>{fmtPct(strip.usPerp.pct)}</b>
+          </span>
+        )}
+        {strip.soxlPerp && (
+          <span
+            style={chipStyle(strip.soxlPerp.pct >= 4 ? 'up' : strip.soxlPerp.pct <= -4 ? 'down' : null)}
+            title={`${strip.soxlPerp.name} (${strip.soxlPerp.src}) · 3倍半导体 · 点击看对标`}
+            onClick={() => onOpenPage?.('crossmarket')}
+          >
+            <span>SOXL(U)</span>
+            <b className={pctCls(strip.soxlPerp.pct)}>{fmtPct(strip.soxlPerp.pct)}</b>
+          </span>
+        )}
+        {strip.btc && (
+          <span style={chipStyle(null)} title={`比特币 7×24 ($${strip.btc.price}) · 点击打开期指与币圈对标页`} onClick={() => onOpenPage?.('crossmarket')}>
+            <span className="muted">BTC</span>
+            <b className={pctCls(strip.btc.pct)}>{fmtPct(strip.btc.pct)}</b>
+            <span className="muted" style={{ fontSize: 10.5 }}>${Math.round(strip.btc.price).toLocaleString()}</span>
+          </span>
+        )}
+        <span style={{ flex: 1 }} />
+        {mutedBanner && plan?.hasAnomaly && (
+          <button type="button" className="mini" style={{ fontSize: 11, padding: '2px 7px', color: 'var(--up)' }} onClick={() => setMutedBanner(false)}>
+            🚨 展开异动对标
+          </button>
+        )}
+        <button
+          type="button"
+          className="mini"
+          style={{ fontSize: 11, padding: '2px 8px' }}
+          onClick={() => onOpenPage?.('crossmarket')}
+        >
+          期指与币圈对标 →
+        </button>
+      </div>
+
+      {/* 期货异动第一时间全站提醒：直接展示对标买啥 ETF */}
+      {showBanner && (
+        <div style={{
+          display: 'flex',
+          flexWrap: 'wrap',
+          alignItems: 'center',
+          gap: 8,
+          padding: '6px 10px',
+          borderRadius: '0 0 8px 8px',
+          border: `1px solid ${isHotBuy ? 'rgba(239,68,68,.55)' : isAvoid ? 'rgba(34,197,94,.55)' : 'rgba(245,158,11,.55)'}`,
+          borderTop: 'none',
+          background: isHotBuy ? 'rgba(239,68,68,.12)' : isAvoid ? 'rgba(34,197,94,.11)' : 'rgba(245,158,11,.10)',
+          fontSize: 12,
+        }}>
+          <b style={{ color: isHotBuy ? 'var(--up)' : isAvoid ? 'var(--down)' : '#f59e0b' }}>
+            {plan.title}
+          </b>
+          {(plan.buyBtns || []).map((b) => (
+            <button
+              key={`buy_${b.code}`}
+              type="button"
+              className="mini active-mini"
+              style={{ fontSize: 11.5, padding: '2px 8px', fontWeight: 700 }}
+              title={`${b.reason} · 点击直接看 ${b.name}(${b.code}) 分时与买点`}
+              onClick={() => onOpenStock?.(b.code, b.name)}
+            >
+              🎯 买 {b.name}({b.code})
+            </button>
+          ))}
+          {(plan.avoidBtns || []).map((b) => (
+            <button
+              key={`avoid_${b.code}`}
+              type="button"
+              className="mini"
+              style={{ fontSize: 11.5, padding: '2px 8px', borderColor: 'rgba(34,197,94,.6)', color: 'var(--down)' }}
+              title={`${b.reason} · 建议避险`}
+              onClick={() => onOpenStock?.(b.code, b.name)}
+            >
+              🛑 避 {b.name}({b.code})
+            </button>
+          ))}
+          <span style={{ flex: 1 }} />
+          <button type="button" className="mini" style={{ fontSize: 10.5, padding: '1px 6px' }} onClick={() => setMutedBanner(true)} title="暂时收起横幅">
+            收起
+          </button>
+        </div>
       )}
-      {strip.tl && (
-        <span style={chipStyle(null)} title="30年国债期货（急跌=资金冲股市）· 点击看K线" onClick={() => onOpenStock?.(strip.tl.code, strip.tl.name)}>
-          <span className="muted">30Y债</span>
-          <b className={pctCls(strip.tl.pct)}>{fmtPct(strip.tl.pct)}</b>
-        </span>
-      )}
-      {strip.btc && (
-        <span style={chipStyle(null)} title={`比特币 7×24 ($${strip.btc.price}) · 点击打开期指与币圈对标页`} onClick={() => onOpenPage?.('crossmarket')}>
-          <span className="muted">BTC</span>
-          <b className={pctCls(strip.btc.pct)}>{fmtPct(strip.btc.pct)}</b>
-          <span className="muted" style={{ fontSize: 10.5 }}>${Math.round(strip.btc.price).toLocaleString()}</span>
-        </span>
-      )}
-      <span style={{ flex: 1 }} />
-      <button
-        type="button"
-        className="mini"
-        style={{ fontSize: 11, padding: '2px 8px' }}
-        onClick={() => onOpenPage?.('crossmarket')}
-      >
-        期指与币圈对标 →
-      </button>
     </div>
   );
 }

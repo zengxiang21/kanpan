@@ -30,13 +30,14 @@ export default function CrossMarketPage({ onOpenStock }) {
 
   const idxFuts = data?.indexFutures || [];
   const bondFuts = data?.bondFutures || [];
+  const cryptoIndices = data?.cryptoIndices || [];
   const globalFuts = data?.globalFutures || [];
   const fx = data?.fxCnh;
   const comms = data?.commodities || [];
   const crypto = data?.crypto || { coins: [], proxies: [] };
-  const alerts = data?.alerts || [];
-  const hasHot = alerts.some((a) => a.level === 'hot');
-  const hasDanger = alerts.some((a) => a.level === 'danger');
+  const plan = data?.etfPlan;
+  const isHotBuy = plan?.status === 'hot_buy' || plan?.status === 'buy';
+  const isAvoid = plan?.status === 'avoid';
 
   return (
     <div className="page">
@@ -50,18 +51,106 @@ export default function CrossMarketPage({ onOpenStock }) {
         <button type="button" className="mini" onClick={() => load(true)}>↻ 刷新</button>
       </div>
 
-      {/* 顶部一句话综合抢跑判定 */}
+      {/* 顶部核心结论卡：发现期货异动 → 第一时间明确展示对标买啥 ETF */}
       <div
         className="panel"
         style={{
           marginBottom: 12,
-          borderLeft: `4px solid ${hasHot ? 'var(--up)' : hasDanger ? 'var(--down)' : 'var(--accent, #3b82f6)'}`,
-          background: hasHot ? 'rgba(239,68,68,.09)' : hasDanger ? 'rgba(34,197,94,.08)' : undefined,
+          borderLeft: `4px solid ${isHotBuy ? 'var(--up)' : isAvoid ? 'var(--down)' : 'var(--accent, #3b82f6)'}`,
+          background: isHotBuy ? 'rgba(239,68,68,.09)' : isAvoid ? 'rgba(34,197,94,.08)' : undefined,
         }}
       >
-        <div style={{ fontSize: 13.5, fontWeight: 700, lineHeight: 1.55 }}>{data?.headline}</div>
+        <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+          <div style={{ fontSize: 14.5, fontWeight: 800, lineHeight: 1.5, color: isHotBuy ? 'var(--up)' : isAvoid ? 'var(--down)' : undefined }}>
+            {plan?.title || data?.headline}
+          </div>
+          {plan?.hasAnomaly && (
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+              {(plan.buyBtns || []).map((b) => (
+                <button
+                  key={`top_buy_${b.code}`}
+                  type="button"
+                  className="mini active-mini"
+                  style={{ fontSize: 12, fontWeight: 700, padding: '3px 10px' }}
+                  onClick={() => onOpenStock?.(b.code, b.name)}
+                >
+                  🎯 买 {b.name}({b.code})
+                </button>
+              ))}
+              {(plan.avoidBtns || []).map((b) => (
+                <button
+                  key={`top_avoid_${b.code}`}
+                  type="button"
+                  className="mini"
+                  style={{ fontSize: 12, padding: '3px 10px', borderColor: 'rgba(34,197,94,.65)', color: 'var(--down)' }}
+                  onClick={() => onOpenStock?.(b.code, b.name)}
+                >
+                  🛑 避 {b.name}({b.code})
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+
+        {/* 逐条异动 → 对标 ETF 买点明细 */}
+        {plan?.picks?.length > 0 ? (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 6, marginTop: 10 }}>
+            {plan.picks.map((p, idx) => (
+              <div
+                key={`${p.triggerCode}_${p.etfCode}_${idx}`}
+                style={{
+                  display: 'flex',
+                  flexWrap: 'wrap',
+                  alignItems: 'center',
+                  gap: 8,
+                  padding: '7px 10px',
+                  borderRadius: 6,
+                  background: 'rgba(0,0,0,.18)',
+                  border: '1px solid var(--border)',
+                  fontSize: 12.5,
+                }}
+              >
+                <span style={{
+                  padding: '2px 7px',
+                  borderRadius: 4,
+                  fontSize: 11.5,
+                  fontWeight: 700,
+                  background: p.dir === 'buy' ? 'var(--up)' : p.dir === 'avoid' ? 'var(--down)' : '#f59e0b',
+                  color: '#fff',
+                  whiteSpace: 'nowrap',
+                }}>
+                  {p.dirLabel}
+                </span>
+                <span style={{ fontWeight: 600 }}>{p.trigger}</span>
+                <span className="muted">→</span>
+                <button
+                  type="button"
+                  className={`mini ${p.dir === 'buy' ? 'active-mini' : ''}`}
+                  style={{ fontWeight: 700 }}
+                  onClick={() => onOpenStock?.(p.etfCode, p.etfName)}
+                >
+                  {p.etfName}({p.etfCode})
+                </button>
+                {(p.extraEtfs || []).map((ex) => (
+                  <button
+                    key={ex.code}
+                    type="button"
+                    className="mini"
+                    onClick={() => onOpenStock?.(ex.code, ex.name)}
+                  >
+                    + {ex.name}({ex.code})
+                  </button>
+                ))}
+                <span className="muted" style={{ fontSize: 12 }}>{p.how}</span>
+              </div>
+            ))}
+          </div>
+        ) : (
+          <div className="muted" style={{ fontSize: 12.5, marginTop: 6 }}>{plan?.summary}</div>
+        )}
+
         {data?.styleSpread && (
-          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 12, marginTop: 6, fontSize: 12 }}>
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 12, marginTop: 8, fontSize: 12 }}>
             <span>
               <b>大小盘风格（IM vs IH）：</b>
               <span className={pctCls(data.styleSpread.diff)} style={{ fontWeight: 700 }}>
@@ -199,10 +288,67 @@ export default function CrossMarketPage({ onOpenStock }) {
         )}
       </div>
 
-      {/* 区块 2：境外先行 + 汇率 + 国内大宗商品（对标 A 股板块/ETF） */}
+      {/* 区块 2：币圈 7×24 股指永续（USDT/USDC）—— 韩国 · 美国 · 亚太对照（大A开盘常跟随） */}
       <div className="panel" style={{ marginBottom: 12 }}>
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 8 }}>
-          <h3 style={{ margin: 0 }}>2. 境外先行 &amp; 大宗商品期货（对标 A 股板块与 ETF）</h3>
+          <h3 style={{ margin: 0 }}>2. 币圈 7×24 股指永续（USDT/USDC · 韩国 / 美国 / 亚太对照）</h3>
+          <span className="muted" style={{ fontSize: 11 }}>Gate USDT永续 + Hyperliquid 实时盘口 · 周末/盘前大A先行锚</span>
+        </div>
+        {cryptoIndices.length === 0 ? (
+          <div className="empty">暂无币圈股指永续报价</div>
+        ) : (
+          <div style={{ overflowX: 'auto' }}>
+            <table className="tbl compact">
+              <thead>
+                <tr>
+                  <th>地区</th>
+                  <th>币圈股指永续</th>
+                  <th>来源</th>
+                  <th className="num">现价 ($)</th>
+                  <th className="num">24h 涨跌</th>
+                  <th className="num">24h 成交</th>
+                  <th>对标 A 股 ETF</th>
+                </tr>
+              </thead>
+              <tbody>
+                {cryptoIndices.map((r) => (
+                  <tr key={r.id}>
+                    <td style={{ whiteSpace: 'nowrap', fontWeight: 600 }}>{r.region}</td>
+                    <td>
+                      <b>{r.name}</b>
+                      <small className="muted" style={{ marginLeft: 6 }}>{r.contract}</small>
+                    </td>
+                    <td>
+                      <span className="tag" style={{ fontSize: 10.5 }}>{r.source}</span>
+                    </td>
+                    <td className="num bold">{r.price.toLocaleString()}</td>
+                    <td className={`num bold ${pctCls(r.pct)}`}>{fmtPct(r.pct)}</td>
+                    <td className="num muted" style={{ fontSize: 11.5 }}>
+                      {r.vlmWanUsd >= 10000 ? `$${(r.vlmWanUsd / 10000).toFixed(2)}亿` : `$${r.vlmWanUsd}万`}
+                    </td>
+                    <td style={{ fontSize: 12 }}>
+                      <button
+                        type="button"
+                        className="mini"
+                        style={{ marginRight: 6, fontWeight: 600 }}
+                        onClick={() => onOpenStock?.(r.etfCode, r.etfName)}
+                      >
+                        {r.etfName}({r.etfCode})
+                      </button>
+                      <span className="muted">{r.aMap}</span>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+
+      {/* 区块 3：境外先行 + 汇率 + 国内大宗商品（对标 A 股板块/ETF） */}
+      <div className="panel" style={{ marginBottom: 12 }}>
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 8 }}>
+          <h3 style={{ margin: 0 }}>3. 境外传统期货 &amp; 国内大宗商品（对标 A 股板块与 ETF）</h3>
           <span className="muted" style={{ fontSize: 11 }}>点品种看期货日K · 点右侧按钮看对应 A 股 ETF</span>
         </div>
         <div style={{ overflowX: 'auto' }}>
@@ -249,10 +395,10 @@ export default function CrossMarketPage({ onOpenStock }) {
         </div>
       </div>
 
-      {/* 区块 3：币圈 7×24 风向标 & 港/美/A股对标 */}
+      {/* 区块 4：币圈 7×24 主流币风向标 & 港/美/A股对标 */}
       <div className="panel" style={{ marginBottom: 12 }}>
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 6 }}>
-          <h3 style={{ margin: 0 }}>3. 币圈 7×24 风险偏好 &amp; 港/美/A股对标</h3>
+          <h3 style={{ margin: 0 }}>4. 币圈 7×24 主流币 &amp; 港/美股加密对标</h3>
           <span className="muted" style={{ fontSize: 11 }}>Hyperliquid 实时永续（周末/盘前先行于纳指与科技成长）</span>
         </div>
         <div style={{ fontSize: 12.5, marginBottom: 10, padding: '6px 10px', borderRadius: 6, background: 'rgba(255,255,255,.03)', border: '1px solid var(--border)' }}>
