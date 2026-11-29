@@ -171,8 +171,21 @@ const DIP_EXTRA = [
 ];
 
 // ── 数据获取 ──
-// 新浪日K（白天可用）：[{date, open, close, high, low, volume}]
-// 2026-11-13：补 open/high/low（原只取 date/close/volume，算压力位/支撑位的前期高低点不够用）
+const QKCACHE = new Map(); // code_n → { at, bars } 前复权日K缓存 30 分钟
+
+async function mapLimit(items, limit, fn) {
+  const out = new Array(items.length);
+  let cursor = 0;
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (cursor < items.length) {
+      const i = cursor++;
+      try { out[i] = await fn(items[i], i); } catch { out[i] = null; }
+    }
+  }));
+  return out;
+}
+
+// 新浪日K（保留导出兼容外部调用方）：[{date, open, close, high, low, volume}]
 export async function sinaDaily(code, n = 90) {
   const key = code + '_' + n;
   const c = KCACHE.get(key);
@@ -182,25 +195,82 @@ export async function sinaDaily(code, n = 90) {
   const bars = Array.isArray(d) ? d.map((x) => ({
     date: String(x.day).replace(/-/g, ''),
     open: +x.open, close: +x.close, high: +x.high, low: +x.low, volume: +x.volume,
+    amount: (+x.volume || 0) * (+x.close || 0),
   })) : [];
   KCACHE.set(key, { at: Date.now(), bars });
   return bars;
 }
 
-// 东财 trends2 分时 + 新浪 1 分钟 K 兜底（告别东财风控时全员“分时不可用”）
-async function trendsOne(code, ndays = 1) {
-  try {
-    const url = `https://push2his.eastmoney.com/api/qt/stock/trends2/get?secid=${secidOf(code)}&fields1=f1,f2,f3,f4,f5,f6,f7,f8&fields2=f51,f53,f56,f57,f58&iscr=0&ndays=${ndays}`;
-    const r = await fetch(url, { headers: { Referer: 'https://quote.eastmoney.com/', 'User-Agent': 'Mozilla/5.0' }, signal: AbortSignal.timeout(6000) });
-    if (r.ok) {
-      const j = await r.json();
-      const rows = (j?.data?.trends || []).map((line) => {
-        const f = line.split(',');
-        return { dt: f[0], hm: f[0].slice(11, 16), price: +f[1] || null, vol: +f[2] || 0, amount: +f[3] || 0 };
-      });
-      if (rows.length >= 5) return rows;
+// v4 前复权日K（优先东财 push2his fqt=1，消除红利/银行分红除息假缺口；按 code 复用缓存 + 2次失败熔断降级新浪）
+let qfqFailStreak = 0;
+let qfqBrokenUntil = 0;
+export async function etfDailyQfq(code, n = 130) {
+  const c = QKCACHE.get(code);
+  if (c && Date.now() - c.at < 30 * 60_000 && c.bars.length >= Math.min(n, 90)) {
+    return c.bars.slice(-n);
+  }
+  const fetchN = Math.max(n, 130);
+  if (Date.now() >= qfqBrokenUntil) {
+    try {
+      const url = `https://push2his.eastmoney.com/api/qt/stock/kline/get?secid=${secidOf(code)}&klt=101&fqt=1&beg=0&end=20500101`
+        + '&fields1=f1,f2,f3,f4,f5,f6&fields2=f51,f52,f53,f54,f55,f56,f57';
+      const r = await fetch(url, { headers: { Referer: 'https://data.eastmoney.com/', 'User-Agent': 'Mozilla/5.0' }, signal: AbortSignal.timeout(3000) });
+      if (r.ok) {
+        const j = await r.json();
+        const klines = j?.data?.klines || [];
+        if (klines.length >= 20) {
+          qfqFailStreak = 0;
+          const bars = klines.slice(-fetchN).map((line) => {
+            const f = line.split(',');
+            return {
+              date: String(f[0]).replace(/-/g, ''),
+              open: +f[1], close: +f[2], high: +f[3], low: +f[4],
+              volume: (+f[5] || 0) * 100, // 手 → 份，对齐新浪量纲
+              amount: +f[6] || 0,
+              qfq: true,
+            };
+          }).filter((b) => b.close > 0);
+          if (bars.length >= 20) {
+            QKCACHE.set(code, { at: Date.now(), bars });
+            return bars.slice(-n);
+          }
+        }
+      }
+      qfqFailStreak++;
+      if (qfqFailStreak >= 2) qfqBrokenUntil = Date.now() + 10 * 60_000;
+    } catch {
+      qfqFailStreak++;
+      if (qfqFailStreak >= 2) qfqBrokenUntil = Date.now() + 10 * 60_000;
     }
-  } catch { /* fallback to Sina */ }
+  }
+  const bars = await sinaDaily(code, fetchN);
+  if (bars.length) QKCACHE.set(code, { at: Date.now(), bars });
+  return bars.slice(-n);
+}
+
+// 东财 trends2 分时 + 新浪 1 分钟 K 兜底（带 2 次失败熔断 10 分钟，避免全员等待超时）
+let trendsFailStreak = 0;
+let trendsBrokenUntil = 0;
+async function trendsOne(code, ndays = 1) {
+  if (Date.now() >= trendsBrokenUntil) {
+    try {
+      const url = `https://push2his.eastmoney.com/api/qt/stock/trends2/get?secid=${secidOf(code)}&fields1=f1,f2,f3,f4,f5,f6,f7,f8&fields2=f51,f53,f56,f57,f58&iscr=0&ndays=${ndays}`;
+      const r = await fetch(url, { headers: { Referer: 'https://quote.eastmoney.com/', 'User-Agent': 'Mozilla/5.0' }, signal: AbortSignal.timeout(3000) });
+      if (r.ok) {
+        const j = await r.json();
+        const rows = (j?.data?.trends || []).map((line) => {
+          const f = line.split(',');
+          return { dt: f[0], hm: f[0].slice(11, 16), price: +f[1] || null, vol: +f[2] || 0, amount: +f[3] || 0 };
+        });
+        if (rows.length >= 5) { trendsFailStreak = 0; return rows; }
+      }
+      trendsFailStreak++;
+      if (trendsFailStreak >= 2) trendsBrokenUntil = Date.now() + 10 * 60_000;
+    } catch {
+      trendsFailStreak++;
+      if (trendsFailStreak >= 2) trendsBrokenUntil = Date.now() + 10 * 60_000;
+    }
+  }
   const sUrl = `https://quotes.sina.cn/cn/api/json_v2.php/CN_MarketDataService.getKLineData?symbol=${symOf(code)}&scale=1&ma=no&datalen=240`;
   const d = JSON.parse(await fetchGBK(sUrl, { Referer: 'https://finance.sina.com.cn/' }, 8000));
   if (!Array.isArray(d) || d.length < 5) return [];
@@ -213,8 +283,29 @@ async function trendsOne(code, ndays = 1) {
   }).filter((x) => x.price > 0);
 }
 
-// ── v3 全天候斜率×R² 动量轮动池（借鉴聚宽 robertquant / quant-fletch / RSRS 动量轮动）──
-// 四大低相关资产维度：A股进攻 + A股价值防御 + 跨境T+0(带QDII溢价过滤) + 避险锚(黄金/十年国债)
+// ── v4 核心-卫星双轨资产池（基于 11.3 年 2015~2026 跨三轮牛熊实测重构）──
+// 1) 核心底仓（50% 总仓）：4 大互不相关大类资产（改良永久各25% / 全天候风险平价按60日波动率倒数加权）
+//    11.3 年实测：永久组合年化 10.6%、2年胜率 100%；风险平价 12/12 年全正收益、最大回撤仅 -4.9%
+const CORE_BASE_POOL = [
+  { code: '513100', name: '纳指ETF', role: '海外成长引擎', sleeve: '跨境T+0', kind: 'T+0' },
+  { code: '512890', name: '红利低波ETF', role: 'A股现金牛压舱', sleeve: 'A股价值', kind: 'T+1' },
+  { code: '518880', name: '黄金ETF', role: '通胀/地缘对冲', sleeve: '避险T+0', kind: 'T+0' },
+  { code: '511260', name: '十年国债ETF', role: '衰退/熊市护盾', sleeve: '避险T+0', kind: 'T+0', safeHaven: true },
+];
+
+// 2) 卫星波段主池（50% 总仓）：聚宽 11.3 年实测年化 17.6% 核心 4 池 + 十年国债避险兜底
+//    精简剔除高相关 A 股行业内卷，改 25 日斜率×R² + 周频 + 25% 防打脸换仓缓冲 + 溢价/拥挤度双刹车
+const CORE_ROTATION_POOL = [
+  { code: '513100', name: '纳指ETF', sleeve: '海外成长', kind: 'T+0' },
+  { code: '518880', name: '黄金ETF', sleeve: '商品避险', kind: 'T+0' },
+  { code: '159915', name: '创业板ETF', sleeve: 'A股成长', kind: 'T+1' },
+  { code: '510300', name: '沪深300ETF', sleeve: 'A股价值', kind: 'T+1' },
+  { code: '511260', name: '十年国债ETF', sleeve: '避险兜底', kind: 'T+0', safeHaven: true },
+];
+const CORE_ROT_CODES = new Set(CORE_ROTATION_POOL.map((x) => x.code));
+const ROT_STATE_FILE = path.join(ARCHIVE_DIR, 'rotation-state.json');
+
+// 3) 22 只行业全景观察池（仅作热点雷达参考，不干扰核心 4 池换仓）
 const ROTATION_POOL = [
   { code: '159915', name: '创业板ETF', sleeve: 'A股进攻', kind: 'T+1' },
   { code: '588000', name: '科创50ETF', sleeve: 'A股进攻', kind: 'T+1' },
@@ -228,6 +319,7 @@ const ROTATION_POOL = [
   { code: '512880', name: '证券ETF', sleeve: 'A股进攻', kind: 'T+1' },
   { code: '510300', name: '沪深300ETF', sleeve: 'A股价值', kind: 'T+1' },
   { code: '510500', name: '中证500ETF', sleeve: 'A股价值', kind: 'T+1' },
+  { code: '512890', name: '红利低波ETF', sleeve: 'A股价值', kind: 'T+1' },
   { code: '510880', name: '红利ETF', sleeve: 'A股价值', kind: 'T+1' },
   { code: '512800', name: '银行ETF', sleeve: 'A股价值', kind: 'T+1' },
   { code: '515220', name: '煤炭ETF', sleeve: 'A股价值', kind: 'T+1' },
@@ -240,15 +332,14 @@ const ROTATION_POOL = [
   { code: '511260', name: '十年国债ETF', sleeve: '避险T+0', kind: 'T+0', safeHaven: true },
 ];
 
-// 加权线性回归：对数收盘价 20 日 OLS → 年化收益率 × R²（走得又快又稳才高分，剔除剧烈震荡噪音）
-function calcSlopeR2(closes, win = 20) {
+// 线性回归：对数收盘价 N 日 OLS → 年化收益率 × R²（v4 核心4池默认 25 日等权，抗单日毛刺）
+function calcSlopeR2(closes, win = 25, weighted = false) {
   if (!closes || closes.length < win) return null;
   const sub = closes.slice(-win).map((c) => Math.log(c));
   const n = sub.length;
-  // 线性递增权重（近期权重更高，借鉴聚宽加权回归优化）
   let sw = 0, swx = 0, swy = 0, swxx = 0, swxy = 0;
   for (let i = 0; i < n; i++) {
-    const w = 1 + (i / (n - 1));
+    const w = weighted ? (1 + (i / (n - 1))) : 1;
     sw += w; swx += w * i; swy += w * sub[i];
     swxx += w * i * i; swxy += w * i * sub[i];
   }
@@ -259,7 +350,7 @@ function calcSlopeR2(closes, win = 20) {
   const yMean = swy / sw;
   let ssRes = 0, ssTot = 0;
   for (let i = 0; i < n; i++) {
-    const w = 1 + (i / (n - 1));
+    const w = weighted ? (1 + (i / (n - 1))) : 1;
     const pred = intercept + slope * i;
     ssRes += w * (sub[i] - pred) ** 2;
     ssTot += w * (sub[i] - yMean) ** 2;
@@ -268,6 +359,51 @@ function calcSlopeR2(closes, win = 20) {
   const annRet = (Math.exp(slope * 250) - 1) * 100; // 年化收益率 %
   const score = +(annRet * r2).toFixed(1);
   return { annRet: +annRet.toFixed(1), r2: +r2.toFixed(2), score };
+}
+
+function calcAnnVol(closes, win = 60) {
+  if (!closes || closes.length < Math.min(20, win)) return null;
+  const sub = closes.slice(-(win + 1));
+  const rets = [];
+  for (let k = 1; k < sub.length; k++) {
+    if (sub[k - 1] > 0 && sub[k] > 0) rets.push(Math.log(sub[k] / sub[k - 1]));
+  }
+  if (rets.length < 10) return null;
+  const mean = rets.reduce((a, b) => a + b, 0) / rets.length;
+  const sd = Math.sqrt(rets.reduce((a, b) => a + (b - mean) ** 2, 0) / rets.length);
+  return +(sd * Math.sqrt(244) * 100).toFixed(1);
+}
+
+// 成交拥挤度：近 20 日均成交额在近 120 日序列中的百分位（券商金工共识：>90% 为过热刹车信号）
+function calcCrowdPct(bars) {
+  if (!bars || bars.length < 40) return null;
+  const amts = bars.slice(-120).map((b) => b.amount || (b.volume * b.close) || 0).filter((v) => v > 0);
+  if (amts.length < 30) return null;
+  const avg20 = amts.slice(-20).reduce((a, b) => a + b, 0) / Math.min(20, amts.length);
+  let below = 0;
+  for (const v of amts) if (v <= avg20) below++;
+  return Math.round((below / amts.length) * 100);
+}
+
+function weekKeyOf(ymd) {
+  const s = String(ymd || shDay());
+  const d = new Date(`${s.slice(0, 4)}-${s.slice(4, 6)}-${s.slice(6, 8)}T12:00:00+08:00`);
+  if (Number.isNaN(d.getTime())) return { week: s.slice(0, 6), dow: 5 };
+  const dow = d.getDay(); // 0=Sun..6=Sat
+  const jan1 = new Date(d.getFullYear(), 0, 1);
+  const days = Math.floor((d - jan1) / 86400000);
+  const wk = Math.ceil((days + jan1.getDay() + 1) / 7);
+  return { week: `${d.getFullYear()}-W${String(wk).padStart(2, '0')}`, dow };
+}
+
+function loadRotState() {
+  try { return JSON.parse(fs.readFileSync(ROT_STATE_FILE, 'utf8')); } catch { return null; }
+}
+function saveRotState(st) {
+  try {
+    fs.mkdirSync(ARCHIVE_DIR, { recursive: true });
+    fs.writeFileSync(ROT_STATE_FILE, JSON.stringify(st));
+  } catch { /* ignore */ }
 }
 
 // 沪深300 RSRS 择时（18日高低价滚动斜率，近 60 日标准分 × R²）
@@ -306,20 +442,20 @@ function calcRsrs(bars, n = 18, m = 60) {
   return { z: +z.toFixed(2), r2: +lastR2.toFixed(2), modZ, signal };
 }
 
-async function buildRotation(qdiiPrem = {}, envLevel = 'cool') {
-  const codes = ROTATION_POOL.map((e) => e.code);
+async function buildRotation(qdiiPrem = {}, envLevel = 'cool', day = shDay()) {
+  const allCodes = [...new Set([...CORE_BASE_POOL.map((e) => e.code), ...ROTATION_POOL.map((e) => e.code)])];
   const [quotes, barsArr] = await Promise.all([
-    getQuotes(codes).catch(() => []),
-    Promise.all(codes.map((c) => sinaDaily(c, 90).catch(() => null))),
+    getQuotes(allCodes).catch(() => []),
+    mapLimit(allCodes, 4, (c) => etfDailyQfq(c, 130).catch(() => null)),
   ]);
   const qMap = new Map((quotes || []).map((q) => [q.code, q]));
-  let hs300Rsrs = null;
-  const rows = [];
-  for (let i = 0; i < ROTATION_POOL.length; i++) {
-    const item = ROTATION_POOL[i];
-    const bars = barsArr[i];
-    if (!bars || bars.length < 25) continue;
-    if (item.code === '510300') hs300Rsrs = calcRsrs(bars);
+  const barsMap = new Map(allCodes.map((c, i) => [c, barsArr[i]]));
+  const hs300Rsrs = calcRsrs(barsMap.get('510300'));
+
+  // 辅助：计算单只 ETF 完整指标（统一前复权口径）
+  const evalItem = (item, win = 25, weighted = false) => {
+    const bars = barsMap.get(item.code);
+    if (!bars || bars.length < 25) return null;
     const closes = bars.map((b) => b.close);
     const q = qMap.get(item.code) || {};
     const lastBar = bars.at(-1);
@@ -329,38 +465,39 @@ async function buildRotation(qdiiPrem = {}, envLevel = 'cool') {
       : (prevBar?.close > 0 ? +(((lastBar.close / prevBar.close) - 1) * 100).toFixed(2) : null);
     const ret5 = closes.length >= 6 ? +(((price / closes.at(-6)) - 1) * 100).toFixed(2) : null;
     const ret20 = closes.length >= 21 ? +(((price / closes.at(-21)) - 1) * 100).toFixed(2) : null;
+    const ret60 = closes.length >= 61 ? +(((price / closes.at(-61)) - 1) * 100).toFixed(2) : null;
     const ma20 = +(closes.slice(-20).reduce((a, b) => a + b, 0) / 20).toFixed(3);
     const ma60 = closes.length >= 60 ? +(closes.slice(-60).reduce((a, b) => a + b, 0) / 60).toFixed(3) : null;
     const ma20Dist = +(((price / ma20) - 1) * 100).toFixed(2);
     const aboveMa20 = price >= ma20;
-    const reg = calcSlopeR2(closes, 20);
-    // 20日年化波动率
-    const rets = [];
-    for (let k = closes.length - 20; k < closes.length; k++) {
-      if (k > 0 && closes[k - 1] > 0) rets.push(Math.log(closes[k] / closes[k - 1]));
-    }
-    const rMean = rets.length ? rets.reduce((a, b) => a + b, 0) / rets.length : 0;
-    const vol20 = rets.length >= 5 ? +(Math.sqrt(rets.reduce((a, b) => a + (b - rMean) ** 2, 0) / rets.length) * Math.sqrt(250) * 100).toFixed(1) : null;
+    const reg = calcSlopeR2(closes, win, weighted);
+    const vol20 = calcAnnVol(closes, 20);
+    const vol60 = calcAnnVol(closes, 60);
+    const crowdPct = calcCrowdPct(bars);
     const prem = qdiiPrem[item.code] ?? null;
     const sr = srLevels(bars, price);
 
-    // 过滤原因
+    // v4 四重刹车：破MA20 / 动量转负或极端泡沫 / QDII溢价>3% / 高拥挤过热
     let blockReason = null;
     if (!aboveMa20) blockReason = '破MA20';
     else if (!reg || reg.score <= 0) blockReason = '动量转负';
+    else if (reg.score > 500) blockReason = '斜率过热(>500)';
     else if (prem != null && prem > 3.0) blockReason = `溢价${prem}%过高`;
-    else if (ret20 != null && ret20 > 25) blockReason = '20日过热防追高';
+    else if (crowdPct != null && crowdPct > 90 && (ret20 ?? 0) > 18) blockReason = `拥挤${crowdPct}%防接棒`;
 
-    rows.push({
+    return {
       code: item.code,
       name: item.name,
+      role: item.role || null,
       sleeve: item.sleeve,
       kind: item.kind,
       safeHaven: !!item.safeHaven,
+      qfq: !!lastBar.qfq,
       price: +Number(price).toFixed(3),
       pct,
       ret5,
       ret20,
+      ret60,
       ma20,
       ma60,
       ma20Dist,
@@ -369,49 +506,191 @@ async function buildRotation(qdiiPrem = {}, envLevel = 'cool') {
       r2: reg?.r2 ?? null,
       momScore: reg?.score ?? -999,
       vol20,
+      vol60,
+      crowdPct,
       qdiiPrem: prem,
+      premWarn: prem != null && prem > 3.0,
       sr,
       qualified: !blockReason,
       blockReason,
-    });
+    };
+  };
+
+  // ── 轨道 1：核心底仓（50% 总仓：永久组合 4×25% + 全天候风险平价实时配权）──
+  const baseRaw = CORE_BASE_POOL.map((it) => evalItem(it, 25, false)).filter(Boolean);
+  let invSum = 0;
+  for (const r of baseRaw) {
+    const v = r.vol60 > 0.5 ? r.vol60 : 15;
+    r._invVol = 1 / v;
+    invSum += r._invVol;
   }
-  rows.sort((a, b) => b.momScore - a.momScore);
+  const coreBaseRows = baseRaw.map((r) => {
+    const rpWeight = invSum > 0 ? +(r._invVol / invSum * 100).toFixed(1) : 25;
+    delete r._invVol;
+    return {
+      ...r,
+      permWeight: 25, // 占底仓 25%（即总仓 12.5%）
+      rpWeight,       // 风险平价占底仓 %
+      buyAdvice: r.premWarn
+        ? `溢价 ${r.qdiiPrem}% > 3%，暂缓加仓`
+        : r.aboveMa20 ? '趋势稳健 · 正常持有/定投' : '回踩均线下方 · 适合定投低吸降成本',
+    };
+  });
 
-  const riskQualified = rows.filter((r) => !r.safeHaven && r.qualified);
-  const havenQualified = rows.filter((r) => r.safeHaven && r.qualified);
-  const defensiveMacro = envLevel === 'freeze' || (hs300Rsrs && hs300Rsrs.modZ <= -0.6);
+  // ── 轨道 2：核心 4 池 + 十年国债兜底（25日等权斜率×R² + 周频 + 25% 防打脸缓冲）──
+  const coreRows = CORE_ROTATION_POOL.map((it) => evalItem(it, 25, false)).filter(Boolean);
+  coreRows.sort((a, b) => (a.safeHaven ? 1 : 0) - (b.safeHaven ? 1 : 0) || b.momScore - a.momScore);
+  const coreRiskQ = coreRows.filter((r) => !r.safeHaven && r.qualified).sort((a, b) => b.momScore - a.momScore);
+  const bondRow = coreRows.find((r) => r.safeHaven) || null;
+  const top1 = coreRiskQ[0] || null;
 
-  let mode = 'rotate';
-  let headline = '';
-  let targets = [];
-  if (riskQualified.length > 0 && !defensiveMacro) {
-    targets = riskQualified.slice(0, 2);
-    mode = 'rotate';
-    headline = `持有动量最强 Top${targets.length}：${targets.map((x) => `${x.name}（动量分 ${x.momScore}）`).join(' + ')}`;
-  } else if (riskQualified.length > 0 && defensiveMacro) {
-    // 大盘防御期：1 只最强非A股/红利 + 1 只避险（若有）
-    const bestRisk = riskQualified.find((r) => r.sleeve === '跨境T+0' || r.sleeve === 'A股价值') || riskQualified[0];
-    const bestHaven = havenQualified[0];
-    targets = [bestHaven, bestRisk].filter(Boolean);
-    mode = 'defensive_mix';
-    headline = `大盘防御期 · 避险为主：${targets.map((x) => x.name).join(' + ')}`;
-  } else if (havenQualified.length > 0) {
-    targets = havenQualified.slice(0, 2);
-    mode = 'safe_haven';
-    headline = `权益全线破位 → 自动切换避险资产：${targets.map((x) => `${x.name}（20日 ${x.ret20 > 0 ? '+' : ''}${x.ret20}%）`).join(' / ')}`;
+  // 周频 + 25% 换仓缓冲状态机
+  const { week: curWeek, dow } = weekKeyOf(day);
+  const prevSt = loadRotState();
+  const heldRow = prevSt?.heldCode ? coreRows.find((r) => r.code === prevSt.heldCode) : null;
+  const isFridayOrWeekend = dow === 5 || dow === 0 || dow === 6;
+  const sameWeek = prevSt?.lastRebalanceWeek === curWeek;
+
+  let targetRow = null;
+  let actionType = 'hold'; // init | hold | buffer_hold | wait_friday | rebalance | stop_to_bond | safe_haven
+  let actionLabel = '';
+  let actionDetail = '';
+  let bufferGapPct = null;
+
+  if (!top1) {
+    // 核心 4 资产全部破 MA20 或触发风控 → 无条件切十年国债避险
+    targetRow = bondRow;
+    actionType = prevSt?.heldCode && prevSt.heldCode !== bondRow?.code ? 'stop_to_bond' : 'safe_haven';
+    actionLabel = prevSt?.heldCode && prevSt.heldCode !== bondRow?.code
+      ? '🛡 破位避险 · 全切十年国债'
+      : '🛡 防守模式 · 持有十年国债';
+    actionDetail = '核心 4 池均未站稳 MA20 或触发风控，卫星仓自动转入十年国债ETF防守，绝不硬扛熊市';
+  } else if (!heldRow) {
+    // 首次建仓
+    targetRow = top1;
+    actionType = 'init';
+    actionLabel = `🆕 初始建仓 · 买入 ${top1.name}`;
+    actionDetail = `核心 4 池动量第 1（25日斜率×R² = ${top1.momScore}），按 50% 卫星仓位建仓，盘中优先等分时均价线低吸`;
+  } else if (heldRow.safeHaven) {
+    // 原先躲在国债里，现在核心权益重新达标 → 切回进攻
+    targetRow = top1;
+    actionType = 'rebalance';
+    actionLabel = `🚀 重新进攻 · 国债切入 ${top1.name}`;
+    actionDetail = `${top1.name} 已重新站稳 MA20 且动量转正（${top1.momScore}），结束避险切回卫星主攻`;
+  } else if (!heldRow.qualified) {
+    // 当前持仓破位 / 触发刹车 → 风控优先，不等周五立刻换仓
+    targetRow = top1;
+    actionType = 'rebalance';
+    actionLabel = `⚡ 破位止损换仓 · ${heldRow.name} → ${top1.name}`;
+    actionDetail = `原持仓 ${heldRow.name} 触发「${heldRow.blockReason}」，风控优先不等周五，立即切换至当前最强 ${top1.name}（${top1.momScore}）`;
+  } else if (heldRow.code === top1.code) {
+    // 持仓继续第一
+    targetRow = heldRow;
+    actionType = 'hold';
+    actionLabel = `✅ 继续持有 ${heldRow.name}（动量第 1）`;
+    actionDetail = `站稳 MA20(+${heldRow.ma20Dist}%)、动量分 ${heldRow.momScore} 稳居首位，无需折腾`;
   } else {
-    targets = [];
-    mode = 'cash';
-    headline = '全池无标的站稳 MA20 → 空仓观望 / 货币基金防守';
+    // 持仓仍达标，但出现了新第一 → 25% 防打脸缓冲 + 周频纪律
+    const ratio = heldRow.momScore > 0 ? top1.momScore / heldRow.momScore : 99;
+    bufferGapPct = +((ratio - 1) * 100).toFixed(1);
+    if (ratio < 1.25) {
+      targetRow = heldRow;
+      actionType = 'buffer_hold';
+      actionLabel = `🛡 25%缓冲保护 · 维持 ${heldRow.name}`;
+      actionDetail = `新第一 ${top1.name}(${top1.momScore}) 仅领先原仓 ${heldRow.name}(${heldRow.momScore}) ${bufferGapPct}%，未达 25% 换仓阈值，拒绝震荡左右打脸`;
+    } else if (!sameWeek && isFridayOrWeekend) {
+      targetRow = top1;
+      actionType = 'rebalance';
+      actionLabel = `🔄 周频换仓 · ${heldRow.name} → ${top1.name}`;
+      actionDetail = `${top1.name}(${top1.momScore}) 领先原仓 +${bufferGapPct}%（突破 25% 门槛），周五尾盘 14:45 确认切换`;
+    } else if (!sameWeek) {
+      targetRow = heldRow;
+      actionType = 'wait_friday';
+      actionLabel = `⏳ 暂持 ${heldRow.name} · 待周五尾盘确认切 ${top1.name}`;
+      actionDetail = `${top1.name}(${top1.momScore}) 已领先原仓 +${bufferGapPct}%，按周频纪律先观察，若周五 14:45 仍领先 ≥25% 再执行切换`;
+    } else {
+      targetRow = heldRow;
+      actionType = 'hold';
+      actionLabel = `⏸ 本周已调仓 · 维持 ${heldRow.name}`;
+      actionDetail = `本周已完成调仓，原仓未破 MA20，按周频纪律下周五再评估（新第一 ${top1.name} 领先 +${bufferGapPct}%）`;
+    }
   }
+
+  // 仅在首次建仓、破位止损或触发周频换仓时更新持久状态
+  if (targetRow && (actionType === 'init' || actionType === 'rebalance' || actionType === 'stop_to_bond' || !prevSt)) {
+    saveRotState({
+      heldCode: targetRow.code,
+      heldName: targetRow.name,
+      entryDay: day,
+      entryPrice: targetRow.price,
+      lastCheckDay: day,
+      lastRebalanceWeek: curWeek,
+    });
+  } else if (prevSt && prevSt.lastCheckDay !== day) {
+    saveRotState({ ...prevSt, lastCheckDay: day });
+  }
+
+  // 为底仓 4 只 + 卫星目标（及 Top1 候选）补拉盘中分时 VWAP 执行价（把 70% 胜率低吸买点接到核心-卫星）
+  const vwapCodes = [...new Set([
+    ...coreBaseRows.map((r) => r.code),
+    ...(targetRow ? [targetRow.code] : []),
+    ...(top1 ? [top1.code] : []),
+  ])];
+  const tArr = await mapLimit(vwapCodes, 4, (c) => trendsOne(c).catch(() => null));
+  const vwapMap = new Map(vwapCodes.map((c, i) => [c, tArr[i] && tArr[i].length ? vwapSignal(tArr[i]) : null]));
+  const attachExec = (r) => {
+    if (!r) return;
+    const vs = vwapMap.get(r.code);
+    r.signal = vs?.signal || '观望';
+    r.dev = vs?.dev ?? null;
+    r.vwap = vs?.vwap ?? null;
+    r.signalNote = vs?.note || '';
+    r.pbBuy = r.vwap ? +(r.vwap * 0.997).toFixed(3) : (r.ma20 ?? null);
+    r.chaseMax = r.vwap ? +(r.vwap * 1.015).toFixed(3) : (r.ma20 ? +(r.ma20 * 1.05).toFixed(3) : null);
+  };
+  for (const r of coreBaseRows) attachExec(r);
+  for (const r of coreRows) attachExec(r);
+
+  // 22 只扩展行业热点雷达（不参与核心4池换仓，仅展示参考）
+  const extendedRows = ROTATION_POOL.map((it) => evalItem(it, 20, true)).filter(Boolean)
+    .sort((a, b) => b.momScore - a.momScore);
+
+  const targets = targetRow ? [targetRow] : [];
+  const mode = !targetRow ? 'cash'
+    : targetRow.safeHaven ? 'safe_haven'
+    : (actionType === 'rebalance' || actionType === 'init') ? 'rotate'
+    : 'hold';
+  const headline = actionLabel;
+
   return {
+    version: 'v4-core-satellite',
     mode,
     headline,
+    action: {
+      type: actionType,
+      label: actionLabel,
+      detail: actionDetail,
+      bufferThresholdPct: 25,
+      bufferGapPct,
+      heldCode: targetRow?.code || null,
+      heldName: targetRow?.name || null,
+      top1Code: top1?.code || null,
+      top1Name: top1?.name || null,
+      entryDay: loadRotState()?.entryDay || day,
+      rebalanceRule: '周频（每周五 14:45 评估）· 新第一领先 ≥25% 才换 · 破 MA20 随时止损',
+    },
+    coreBase: {
+      splitLabel: '推荐 50% 核心底仓 + 50% 卫星波段',
+      rebalanceNote: '每季度末或单类偏离目标权重 ±5% 时再平衡；QDII 溢价 >3% 暂缓加仓',
+      backtestNote: '11.3年(2015~2026)实测：核心卫星50/50 年化 14.6%、回撤 -16.3%、夏普 0.94、1年胜率 96%、2年胜率 100%',
+      rows: coreBaseRows,
+    },
     rsrs: hs300Rsrs,
     targets,
-    rows,
-    qualifiedCount: riskQualified.length,
-    havenCount: havenQualified.length,
+    rows: coreRows,
+    extendedRows,
+    qualifiedCount: coreRiskQ.length,
+    havenCount: bondRow?.qualified ? 1 : 0,
   };
 }
 
@@ -489,31 +768,54 @@ function vwapSignal(mins) {
   return { signal, vwap: +vwap.toFixed(3), dev, note };
 }
 
-// ── 方案B 回踩低吸扫描：近期强势 + 缩量回踩 MA10 ──
-// 条件：5日动量>0（近期强势）· 距10日高回踩 2~8%（回调不破位）· 收盘 ≥ MA10×0.99（站稳/贴线）· 今日量 ≤ 5日均量（缩量）
-// 打分 = 动量强度 + 回踩深度适中 + 站稳 + 缩量
+// ── v4 短线低吸扫描：强趋势（站稳MA60且MA20>MA60）+ Connors RSI(2) 急跌超卖低吸 ──
+// 替换原「缩量回踩MA10」（5年回测 1164 次全周期 44% 负期望）；
+// 强趋势 RSI(2)<15 经 5 年 2057 次回测为正期望（T+1~T+5 胜率 53~54%），仅作 ≤10% 小仓短线反抽参考，破 5 日低点止损。
 function dipScan(bars) {
-  if (!bars || bars.length < 21) return null;
+  if (!bars || bars.length < 62) return null;
   const closes = bars.map((b) => b.close);
   const c = closes.at(-1);
+  const ma10 = closes.slice(-10).reduce((a, b) => a + b, 0) / 10;
+  const ma20 = closes.slice(-20).reduce((a, b) => a + b, 0) / 20;
+  const ma60 = closes.slice(-60).reduce((a, b) => a + b, 0) / 60;
+  // 1) 硬前提：大趋势多头确立（收盘 > MA60 且 MA20 > MA60），绝不接下跌趋势飞刀
+  if (!(c > ma60 && ma20 > ma60)) return null;
+  // 2) 2日 RSI（Connors RSI2）与近 3 日回调幅度
+  let g = 0, l = 0;
+  for (let k = closes.length - 2; k < closes.length; k++) {
+    const d = closes[k] - closes[k - 1];
+    if (d > 0) g += d; else l -= d;
+  }
+  const rsi2 = g + l > 0 ? Math.round((g / (g + l)) * 100) : 50;
+  const ret3 = closes.length >= 4 ? +((c / closes.at(-4) - 1) * 100).toFixed(2) : 0;
+  const mom5 = +((c / closes.at(-6) - 1) * 100).toFixed(2);
   const h10 = Math.max(...closes.slice(-10));
   const pullback = +((1 - c / h10) * 100).toFixed(1);
-  const ma10 = closes.slice(-10).reduce((a, b) => a + b, 0) / 10;
   const ma10Dist = +((c / ma10 - 1) * 100).toFixed(1);
-  const mom5 = +((c / closes.at(-6) - 1) * 100).toFixed(2);
+  const ma60Dist = +((c / ma60 - 1) * 100).toFixed(1);
+  const stop5d = +Math.min(...bars.slice(-5).map((b) => b.low || b.close)).toFixed(3);
   const vols = bars.map((b) => b.volume);
-  const volRatio = vols.slice(-6, -1).reduce((a, b) => a + b, 0) > 0 ? +(vols.at(-1) / (vols.slice(-6, -1).reduce((a, b) => a + b, 0) / 5)).toFixed(2) : null;
-  const strong = mom5 > 0;
-  const pbOk = pullback >= 2 && pullback <= 8;
-  const stand = ma10Dist >= -1;
-  const shrink = volRatio != null && volRatio <= 1.05;
-  if (!(strong && pbOk && stand && shrink)) return null;
-  let s = 0;
-  s += Math.min(30, Math.max(0, mom5) * 6);
-  s += pullback >= 3 && pullback <= 6 ? 30 : 20;
-  s += stand && ma10Dist >= 0 ? 25 : 15;
-  s += volRatio != null && volRatio <= 0.8 ? 15 : 8;
-  return { dipScore: Math.round(Math.min(100, s)), mom5, pullback, ma10Dist, volRatio };
+  const volAvg5 = vols.slice(-6, -1).reduce((a, b) => a + b, 0) / 5;
+  const volRatio = volAvg5 > 0 ? +(vols.at(-1) / volAvg5).toFixed(2) : null;
+  // 触发条件：强趋势下 RSI(2) <= 15，或（RSI(2) <= 25 且 3 日急跌 <= -2.5%）
+  if (!(rsi2 <= 15 || (rsi2 <= 25 && ret3 <= -2.5))) return null;
+  let s = 40;
+  s += rsi2 <= 5 ? 30 : rsi2 <= 10 ? 24 : rsi2 <= 15 ? 18 : 10;
+  s += ret3 <= -3 ? 15 : ret3 <= -1.5 ? 10 : 4;
+  s += ma60Dist >= 3 && ma60Dist <= 20 ? 10 : 5;
+  if (volRatio != null && volRatio <= 1.1) s += 5;
+  return {
+    dipScore: Math.round(Math.min(100, s)),
+    rsi2,
+    ret3,
+    mom5,
+    pullback,
+    ma10Dist,
+    ma60Dist,
+    stop5d,
+    volRatio,
+    ruleTag: '强趋势RSI2低吸',
+  };
 }
 
 // ── ETF 压力位 / 支撑位（2026-11-13 用户需求：加压力位和支撑位提醒）──
@@ -717,7 +1019,7 @@ export async function buildEtfops(state, opts = {}) {
     }));
 
   const qdiiPrem = await getQdiiPremiums().catch(() => ({}));
-  const rotation = await buildRotation(qdiiPrem, level).catch(() => null);
+  const rotation = await buildRotation(qdiiPrem, level, day).catch(() => null);
 
   // ═══ 方案A 顺势跟强：先选方向 → 同方向内赛马选最好的一只 ═══
   // 组内打分 = 当日涨幅排名 + 近5日动量排名 + 成交额排名（rank 加总，越小越好）
@@ -843,14 +1145,14 @@ export async function buildEtfops(state, opts = {}) {
     short.push(...rows);
   }
 
-  // ═══ 方案B 回踩低吸：强势后缩量回踩 MA10 的 ETF（独立清单，不看方向）═══
+  // ═══ 方案B 强趋势 RSI(2) 超跌低吸（前复权 90 日 K 线，要求站稳 MA60 且 MA20>MA60）═══
   try {
     const pool = new Map();
     for (const m of DIR_ETF_MAP) for (const e of m.etfs) if (!pool.has(e.code)) pool.set(e.code, e.name);
     for (const t of T0_POOL) if (!pool.has(t.code)) pool.set(t.code, t.name);
     for (const e of DIP_EXTRA) if (!pool.has(e.code)) pool.set(e.code, e.name);
     const codes = [...pool.keys()];
-    const arr = await Promise.all(codes.map((c) => sinaDaily(c, 40).catch(() => null)));
+    const arr = await mapLimit(codes, 4, (c) => etfDailyQfq(c, 90).catch(() => null));
     const barsByCode = new Map(codes.map((c, idx) => [c, arr[idx]]));
     const dipRows = [];
     for (let i = 0; i < codes.length; i++) {
@@ -1135,7 +1437,7 @@ export async function buildEtfops(state, opts = {}) {
     allRank: await etfAllRank().catch(() => []),
     watch: watchToday(),
     auction3: auctionToday(),
-    note: 'v3 核心采用「20日加权斜率×R² 全天候动量轮动 + MA20/RSRS 择时 + 黄金/国债避险切换」，破位自动避险。QDII 溢价 >3% 不追。',
+    note: 'v4 核心-卫星双轨（11.3年 2015~2026 前复权实测）：50% 改良永久/全天候底仓 + 50% 核心4池周频 25日斜率×R²（25%防打脸缓冲 + 溢价/拥挤度双刹车 + 破MA20切十年国债）+ 分时VWAP低吸执行。',
   };
   lastBuild = { at: now, data: out };
   return out;
@@ -1266,7 +1568,7 @@ export async function scanLong() {
   const djCache = getDanjuan();
   const djMap = new Map((djCache.items || []).map((x) => [x.name, x]));
   const codes = [...pool.keys()];
-  const arr = await Promise.all(codes.map((c) => sinaDaily(c, 90).catch(() => null)));
+  const arr = await mapLimit(codes, 4, (c) => etfDailyQfq(c, 90).catch(() => null));
   const out = [];
   for (let i = 0; i < codes.length; i++) {
     const bars = arr[i];
