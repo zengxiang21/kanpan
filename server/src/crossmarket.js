@@ -8,6 +8,7 @@
 //   3. 折叠参考（国债跷跷板 T0/TL0 · 黄金/铜/碳酸锂/原油 · BTC/ETH 主流币）
 // ---------------------------------------------------------------------------
 import { fetchGBK } from './em.js';
+import { sendPush } from './push.js';
 
 const HEADERS_SINA = { Referer: 'https://finance.sina.com.cn/', 'User-Agent': 'Mozilla/5.0' };
 
@@ -586,6 +587,7 @@ export async function buildCrossMarket(force = false) {
     indexFutures,
     a50,
     cryptoIndices,
+    pushLog: cmPushLog.slice().reverse(),
     // 折叠区备用
     more: {
       bondFutures,
@@ -759,4 +761,70 @@ export async function crossMinline(kind, key) {
   const data = { kind, key, anchorTs, main, etf, note };
   minlineCache.set(cacheKey, { at: now, data });
   return data;
+}
+
+// ---------------------------------------------------------------------------
+// 币圈 7×24 急拉快速推送（2026-11-30 用户：要快速推送）
+// 期指抢跑推送已在 alerts.js（仅交易日、仅期指）；币圈这条 7×24 线此前完全没有推送，
+// 而夜盘/周末正是它的价值窗口。规则（全部 critical + 破静默直推，冷却防轰炸）：
+//   ① 1分急拉 ≥+0.5% 或 3分急拉 ≥+1.0% → ⚡ 直推（2h 冷却/标的）
+//   ② 24h 涨跌破 ±3% / ±5% → 直推（6h 冷却/标的/档位）
+// 采样节奏：交易时段由 3s tick 喂（延迟 ≤3s）；收盘/周末由 startCryptoSurgeScheduler 15s 自驱喂
+// （延迟 ≤15s）。push.js 的 dailyMax 上限与 30 分钟同文防重仍生效，双重防轰炸。
+// ---------------------------------------------------------------------------
+const cmPushCooldown = new Map(); // key → 上次推送 ts
+const CM_COOLDOWN_SURGE = 2 * 3600_000;
+const CM_COOLDOWN_TH = 6 * 3600_000;
+export const cmPushLog = []; // 最近推送记录（环形，供 /api/crossmarket 展示）
+
+function cmPushOnce(key, cooldownMs, fn) {
+  const prev = cmPushCooldown.get(key) || 0;
+  if (Date.now() - prev < cooldownMs) return Promise.resolve({ skipped: true, reason: 'cooldown' });
+  cmPushCooldown.set(key, Date.now());
+  return fn();
+}
+
+export async function pushCryptoSurges(data) {
+  try {
+    for (const c of data?.cryptoIndices || []) {
+      const etfTxt = c.etfName ? `${c.etfName}(${c.etfCode})` : '';
+      const s1 = c.surge1m, s3 = c.surge3m, pct = c.pct;
+      const big1 = s1 != null && s1 >= 0.5;
+      const big3 = s3 != null && s3 >= 1.0;
+      if (big1 || big3) {
+        const res = await cmPushOnce(`surge_${c.id}`, CM_COOLDOWN_SURGE, () => sendPush({
+          title: `⚡ ${c.region} ${c.name} ${big1 ? '1分' : '3分'}急拉 ${big1 ? (s1 >= 0 ? '+' : '') + s1 : (s3 >= 0 ? '+' : '') + s3}%`,
+          body: `现价 ${c.price} · 24h ${pct >= 0 ? '+' : ''}${pct}%${big3 ? ` · 3分 ${(s3 >= 0 ? '+' : '') + s3}%` : ''}\n→ 对标 ${etfTxt}（7×24 先行，开盘看补涨/回避）`,
+          priority: 'critical',
+          bypassQuiet: true,
+        }));
+        if (!res?.skipped) cmPushLog.push({ ts: Date.now(), id: c.id, title: `${c.name} 急拉`, ok: true });
+        continue;
+      }
+      for (const th of [5, 3]) {
+        if (pct != null && Math.abs(pct) >= th) {
+          const res = await cmPushOnce(`th_${c.id}_${th}`, CM_COOLDOWN_TH, () => sendPush({
+            title: `${pct > 0 ? '📈' : '📉'} ${c.region} ${c.name} 24h 破 ±${th}%`,
+            body: `现价 ${c.price}（24h ${pct >= 0 ? '+' : ''}${pct}%）\n→ 对标 ${etfTxt}（${c.aMap || '7×24 联动'}）`,
+            priority: 'critical',
+            bypassQuiet: true,
+          }));
+          if (!res?.skipped) cmPushLog.push({ ts: Date.now(), id: c.id, title: `${c.name} 破±${th}%`, ok: true });
+          break; // 只推最高档
+        }
+      }
+    }
+    while (cmPushLog.length > 10) cmPushLog.shift();
+  } catch { /* 推送失败不影响雷达 */ }
+}
+
+// 收盘/周末的自驱采样调度：15s 一轮喂 surgeHist 并评估推送；交易时段 tick(3s) 已在喂，
+// 本调度与缓存(3s)天然去重，无需判断时段。
+let cmSurgeSchedulerStarted = false;
+export function startCryptoSurgeScheduler() {
+  if (cmSurgeSchedulerStarted) return;
+  cmSurgeSchedulerStarted = true;
+  setInterval(() => {
+    buildCrossMarket().then(pushCryptoSurges).catch(() => {});
+  }, 15_000).unref();
 }

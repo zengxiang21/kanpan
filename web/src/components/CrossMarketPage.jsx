@@ -283,8 +283,17 @@ export default function CrossMarketPage({ onOpenStock }) {
       <div className="panel" style={{ marginBottom: 12 }}>
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 8 }}>
           <h3 style={{ margin: 0 }}>2. 币圈 7×24 股指期货 USDT（中国 · 韩国 · 美国对照）</h3>
-          <span className="muted" style={{ fontSize: 11 }}>Bitget / Gate USDT 永续 + HL · 7×24 实时跳动</span>
+          <span className="muted" style={{ fontSize: 11 }}>Bitget / Gate USDT 永续 + HL · 7×24 实时跳动 · 急拉秒推 Bark</span>
         </div>
+        {data?.pushLog?.length > 0 && (
+          <div style={{ fontSize: 11, marginBottom: 6, padding: '4px 8px', borderRadius: 6, background: 'rgba(239,68,68,.08)' }}>
+            📲 近推：{(data.pushLog || []).slice(0, 4).map((p) => {
+              const t = new Date(p.ts);
+              const hm = `${String(t.getHours()).padStart(2, '0')}:${String(t.getMinutes()).padStart(2, '0')}`;
+              return <span key={p.ts} style={{ marginRight: 10 }}><b>{hm}</b> {p.title}</span>;
+            })}
+          </div>
+        )}
         <div style={{ overflowX: 'auto' }}>
           <table className="tbl compact">
             <thead>

@@ -21,7 +21,7 @@ import { buildCovPicks } from './covpick.js';
 import { buildLofmon } from './lofmon.js';
 import { buildNasdaqSignal } from './nasdaq.js';
 import { buildUsDark } from './usdark.js';
-import { buildCrossMarket, crossMinline } from './crossmarket.js';
+import { buildCrossMarket, crossMinline, startCryptoSurgeScheduler } from './crossmarket.js';
 import { computeCyq, computeStockGene, dynamicSealThreshold, buildBullBearCase } from './stockgene.js';
 import { getFflowDay, getFflowRank, getMarginTrend } from './fflow.js';
 import { buildSignalRoi } from './signalroi.js';
@@ -2475,6 +2475,7 @@ const server = app.listen(PORT, '0.0.0.0', () => {
   startWhaleMonitor();
   startCopyTradeMonitor();
   startEqnMonitor();
+  startCryptoSurgeScheduler(); // 币圈 7×24 急拉快速推送（收盘/周末 15s 自驱采样，交易时段复用 3s tick）
   // 后台错峰预热重型慢接口（落盘 SWR 缓存），彻底杜绝首点页面卡在「加载中…」
   setTimeout(() => {
     swrDisk('nationaletf', 60_000, async () => {
