@@ -21,7 +21,7 @@ import { buildCovPicks } from './covpick.js';
 import { buildLofmon } from './lofmon.js';
 import { buildNasdaqSignal } from './nasdaq.js';
 import { buildUsDark } from './usdark.js';
-import { buildCrossMarket } from './crossmarket.js';
+import { buildCrossMarket, crossMinline } from './crossmarket.js';
 import { computeCyq, computeStockGene, dynamicSealThreshold, buildBullBearCase } from './stockgene.js';
 import { getFflowDay, getFflowRank, getMarginTrend } from './fflow.js';
 import { buildSignalRoi } from './signalroi.js';
@@ -227,6 +227,18 @@ app.get('/api/usdark', async (req, res) => {
 
 app.get('/api/crossmarket', async (req, res) => {
   try { res.json(await buildCrossMarket(req.query.force === '1')); } catch (e) { res.status(502).json({ error: e.message }); }
+});
+
+// 期货/币圈对标分钟线（2026-11-30 用户：对标要分钟线可视化）——期货主连/币圈永续 + 对标 ETF 同锚点对照
+app.get('/api/crossmarket/minline', async (req, res) => {
+  try {
+    const kind = String(req.query.kind || '');
+    const key = String(req.query.key || '').trim();
+    if (!['futures', 'crypto', 'etf'].includes(kind) || !/^[A-Za-z0-9]{2,12}$/.test(key)) {
+      return res.status(400).json({ error: 'bad kind/key' });
+    }
+    res.json(await crossMinline(kind, key));
+  } catch (e) { res.status(502).json({ error: e.message }); }
 });
 
 // 个股 CYQ 筹码分布 + 160日历史涨停股性记忆 + 多空红蓝对抗排雷（2026-11-23 借鉴 GitHub 开源游资项目新增）

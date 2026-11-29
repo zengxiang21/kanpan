@@ -624,3 +624,139 @@ export async function fetchFuturesStrip(force = false) {
     return null;
   }
 }
+
+// ---------------------------------------------------------------------------
+// 分钟线对照（2026-11-30 用户：对标要分钟线可视化，光看数字没感觉）
+// 统一输出 { kind, key, anchorTs, main, etf, note }：
+//   main = 期货主连/币圈永续 1 分钟收盘序列，etf = 对标国内 ETF 1 分钟分时序列
+//   anchorTs = 最新 A 股交易日首根分钟柱（期指 09:30 / ETF 09:31），各线按锚点归一化画相对走势——
+//   币圈 7×24 在锚点前的部分即「夜盘先行」，A 股开盘后与期货/ETF 同轴对照，有没有跟上一眼可见。
+// 数据源（全部实测可用，2026-11-29）：新浪 InnerFuturesNewService.getFewMinLine(nf_ 内盘多日 1 分钟窗→切最新交易日)、
+//   东财 trends2 分时(ETF)、Bitget candles / Gate candlesticks / HL candleSnapshot(coin=xyz:<key>)。
+//   外盘期货（hf_ A50/HSI/NQ/GC）无免费分钟线源 → 只画对标 ETF 并注明。
+// ---------------------------------------------------------------------------
+const MINLINE_TTL = 60_000;
+const minlineCache = new Map();
+
+function secidOfCnEtf(code) {
+  return /^(5|6|9)/.test(code) ? `1.${code}` : `0.${code}`;
+}
+
+function sliceLatestDay(pairs) {
+  // pairs: [{t, p}] → 按北京时间日切组，取最新一日
+  const byDay = new Map();
+  for (const b of pairs) {
+    if (!(b.p > 0) || !Number.isFinite(b.t)) continue;
+    const d = new Date(b.t).toLocaleDateString('sv-SE', { timeZone: 'Asia/Shanghai' });
+    if (!byDay.has(d)) byDay.set(d, []);
+    byDay.get(d).push(b);
+  }
+  const days = [...byDay.keys()].sort();
+  return days.length ? byDay.get(days.at(-1)) : [];
+}
+
+async function sinaFutMinutes(sym) {
+  const url = `https://stock2.finance.sina.com.cn/futures/api/jsonp.php/var%20t=/InnerFuturesNewService.getFewMinLine?symbol=${encodeURIComponent(sym)}&type=1`;
+  const r = await fetch(url, { headers: HEADERS_SINA, signal: AbortSignal.timeout(6000) });
+  const txt = await r.text();
+  const m = txt.match(/\[([\s\S]*)\]/);
+  if (!m) return [];
+  const arr = JSON.parse(m[0]);
+  return sliceLatestDay(arr.map((x) => ({
+    t: Date.parse(`${String(x.d).replace(' ', 'T')}+08:00`),
+    p: parseFloat(x.c),
+  })));
+}
+
+async function etfMinutes(code) {
+  const url = `https://push2his.eastmoney.com/api/qt/stock/trends2/get?secid=${secidOfCnEtf(code)}`
+    + '&fields1=f1,f2,f3,f4,f5,f6,f7,f8&fields2=f51,f53&iscr=0&ndays=2';
+  const r = await fetch(url, { headers: { Referer: 'https://quote.eastmoney.com/', 'User-Agent': 'Mozilla/5.0' }, signal: AbortSignal.timeout(6000) });
+  const j = await r.json();
+  const trends = j?.data?.trends || [];
+  return sliceLatestDay(trends.map((line) => {
+    const f = line.split(',');
+    return { t: Date.parse(`${f[0].replace(' ', 'T')}+08:00`), p: parseFloat(f[1]) };
+  }));
+}
+
+async function bitgetMinutes(symbol) {
+  const r = await fetch(`https://api.bitget.com/api/v2/mix/market/candles?symbol=${encodeURIComponent(symbol)}&productType=USDT-FUTURES&granularity=1m&limit=1000`, { headers: { 'User-Agent': 'Mozilla/5.0' }, signal: AbortSignal.timeout(8000) });
+  const j = await r.json();
+  return (j?.data || []).map((x) => ({ t: +x[0], p: parseFloat(x[4]) }));
+}
+
+async function gateMinutes(contract) {
+  const r = await fetch(`https://api.gateio.ws/api/v4/futures/usdt/candlesticks?contract=${encodeURIComponent(contract)}&interval=1m&limit=1000`, { headers: { 'User-Agent': 'Mozilla/5.0' }, signal: AbortSignal.timeout(8000) });
+  const rows = await r.json();
+  if (!Array.isArray(rows)) return [];
+  return rows.map((x) => ({ t: +x.t * 1000, p: parseFloat(x.c) }));
+}
+
+async function hlMinutes(coin) {
+  const r = await fetch('https://api.hyperliquid.xyz/info', {
+    method: 'POST', headers: { 'Content-Type': 'application/json', 'User-Agent': 'Mozilla/5.0' },
+    body: JSON.stringify({ type: 'candleSnapshot', req: { coin, interval: '1m', startTime: Date.now() - 24 * 3600_000 } }),
+    signal: AbortSignal.timeout(8000),
+  });
+  const rows = await r.json();
+  if (!Array.isArray(rows)) return [];
+  return rows.map((x) => ({ t: +x.t, p: parseFloat(x.c) }));
+}
+
+export async function crossMinline(kind, key) {
+  const cacheKey = `${kind}_${key}`;
+  const now = Date.now();
+  const hit = minlineCache.get(cacheKey);
+  if (hit && now - hit.at < MINLINE_TTL) return hit.data;
+
+  let main = { name: key, points: [] };
+  let etfCode = null;
+  let etfName = null;
+  let note = null;
+  if (kind === 'futures') {
+    const meta = [...CFFEX_INDEX, ...CFFEX_BONDS, ...DOMESTIC_COMMODITIES, ...GLOBAL_LEADERS]
+      .find((x) => x.sym === key || x.code === `nf_${key}` || x.code === `hf_${key}`);
+    main.name = meta?.name || key;
+    etfCode = meta?.etfCode || null;
+    etfName = meta?.etfName || null;
+    if (meta && meta.code?.startsWith('hf_')) {
+      note = '外盘期货无免费分钟线源，仅展示对标 ETF 分时';
+    } else {
+      main.points = await sinaFutMinutes(key).catch(() => []);
+      if (!main.points.length) note = '该品种分钟线暂无数据（可能非交易时段）';
+    }
+  } else if (kind === 'crypto') {
+    const spec = CRYPTO_INDEX_SPECS.find((x) => x.id === key);
+    if (!spec) throw new Error('unknown crypto id');
+    main.name = spec.name;
+    etfCode = spec.etfCode;
+    etfName = spec.etfName;
+    // 三所并行取，取样本最多者（与雷达的「量能最深所」可能不同，同一指数永续各所价差极小）
+    const results = await Promise.all([
+      spec.bitgetKey ? bitgetMinutes(spec.bitgetKey).catch(() => []) : Promise.resolve([]),
+      spec.gateKey ? gateMinutes(spec.gateKey).catch(() => []) : Promise.resolve([]),
+      spec.hlKey ? hlMinutes(`xyz:${spec.hlKey}`).catch(() => []) : Promise.resolve([]),
+    ]);
+    results.sort((a, b) => b.length - a.length);
+    main.points = results[0] || [];
+    if (!main.points.length) note = '币圈永续分钟线暂不可用';
+  } else if (kind === 'etf') {
+    etfCode = key;
+    main.points = await etfMinutes(key).catch(() => []);
+    main.name = key;
+  } else {
+    throw new Error('bad kind');
+  }
+
+  let etf = null;
+  if (etfCode) {
+    const pts = await etfMinutes(etfCode).catch(() => []);
+    etf = { code: etfCode, name: etfName || etfCode, points: pts };
+  }
+
+  const anchorTs = main.points[0]?.t || etf?.points?.[0]?.t || now - 3 * 3600_000;
+  const data = { kind, key, anchorTs, main, etf, note };
+  minlineCache.set(cacheKey, { at: now, data });
+  return data;
+}

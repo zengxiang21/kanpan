@@ -1,10 +1,109 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useState, useRef } from 'react';
+import * as echarts from '../lib/echarts.js';
 import { fmtPct, fmtPrice, fmtTime, pctCls } from '../lib/format.js';
+
+// 分钟对照弹窗（2026-11-30 用户：对标要分钟线可视化）——期货主连/币圈永续 + 对标 ETF 同锚归一化双线
+function MinLineChartModal({ spec, onClose }) {
+  const [data, setData] = useState(null);
+  const [err, setErr] = useState(null);
+  const boxRef = useRef(null);
+
+  const load = async () => {
+    try {
+      const r = await fetch(`/api/crossmarket/minline?kind=${spec.kind}&key=${spec.key}`);
+      const j = await r.json();
+      if (j.error) setErr(j.error);
+      else { setData(j); setErr(null); }
+    } catch (e) { setErr(e.message); }
+  };
+  useEffect(() => { load(); }, [spec.key]);
+
+  useEffect(() => {
+    if (!data || !boxRef.current) return undefined;
+    const chart = echarts.init(boxRef.current);
+    const anchorTs = data.anchorTs;
+    // 各线按锚点(最新 A 股交易日首根分钟柱)归一化:锚点前有值取锚点价,序列晚于锚点则以自身首根为基准
+    const mkSeries = (pts) => {
+      if (!pts?.length) return [];
+      let anchorVal = null;
+      for (const p of pts) { if (p.t <= anchorTs) anchorVal = p.p; else break; }
+      if (!(anchorVal > 0)) anchorVal = pts[0].p;
+      return pts.filter((p) => p.p > 0).map((p) => [p.t, +(((p.p / anchorVal) - 1) * 100).toFixed(3)]);
+    };
+    const seriesList = [];
+    if (data.main?.points?.length) seriesList.push({ name: data.main.name, data: mkSeries(data.main.points), color: '#ef4444' });
+    if (data.etf?.points?.length) seriesList.push({ name: `对标 ${data.etf.name}`, data: mkSeries(data.etf.points), color: '#3b82f6' });
+    const spanH = data.main?.points?.length
+      ? (data.main.points.at(-1).t - data.main.points[0].t) / 3600_000 : 0;
+    chart.setOption({
+      backgroundColor: 'transparent',
+      tooltip: { trigger: 'axis', valueFormatter: (v) => `${v >= 0 ? '+' : ''}${v}%` },
+      legend: { top: 0, textStyle: { color: '#9aa4b2', fontSize: 11 } },
+      grid: { left: 46, right: 14, top: 30, bottom: 44 },
+      xAxis: {
+        type: 'time',
+        axisLabel: { color: '#9aa4b2', fontSize: 10.5, formatter: (ms) => {
+          const d = new Date(ms);
+          const hm = `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+          return spanH > 26 ? `${d.getMonth() + 1}/${d.getDate()} ${hm}` : hm;
+        } },
+      },
+      yAxis: {
+        type: 'value',
+        axisLabel: { color: '#9aa4b2', fontSize: 10.5, formatter: '{value}%' },
+        splitLine: { lineStyle: { color: 'rgba(255,255,255,.07)' } },
+      },
+      series: seriesList.map((s) => ({
+        name: s.name, type: 'line', showSymbol: false, connectNulls: true,
+        data: s.data, lineStyle: { width: 1.6 }, itemStyle: { color: s.color }, color: s.color,
+      })),
+    });
+    const onResize = () => chart.resize();
+    window.addEventListener('resize', onResize);
+    return () => { window.removeEventListener('resize', onResize); chart.dispose(); };
+  }, [data]);
+
+  return (
+    <div
+      style={{
+        position: 'fixed', inset: 0, zIndex: 99, background: 'rgba(0,0,0,.62)',
+        display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 14,
+      }}
+      onClick={onClose}
+    >
+      <div
+        className="panel"
+        style={{ width: 'min(860px, 96vw)', maxHeight: '88vh', overflow: 'auto' }}
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 6 }}>
+          <h3 style={{ margin: 0 }}>📈 分钟对照：{spec.title}</h3>
+          <span style={{ flex: 1 }} />
+          <button type="button" className="mini" onClick={load}>↻ 刷新</button>
+          <button type="button" className="mini" onClick={onClose}>✕ 关闭</button>
+        </div>
+        <div className="muted" style={{ fontSize: 11, marginBottom: 6 }}>
+          双线以「最新 A 股交易日开盘」为 0% 基准归一化——币圈 7×24 在开盘前的部分 = 夜盘先行，
+          开盘后与期货/ETF 同轴对照，谁先动、谁没跟上一眼可见。1 分钟收盘价。
+        </div>
+        {err && <div className="empty">{err}</div>}
+        {!data && !err && <div className="empty">拉取分钟线中…</div>}
+        {data && (
+          <>
+            <div ref={boxRef} style={{ width: '100%', height: '58vh', minHeight: 320 }} />
+            {data.note && <div className="muted" style={{ fontSize: 11, marginTop: 4 }}>⚠ {data.note}</div>}
+          </>
+        )}
+      </div>
+    </div>
+  );
+}
 
 export default function CrossMarketPage({ onOpenStock }) {
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(true);
   const [err, setErr] = useState(null);
+  const [chart, setChart] = useState(null);
 
   const load = async (force = false) => {
     try {
@@ -164,6 +263,14 @@ export default function CrossMarketPage({ onOpenStock }) {
                     <button type="button" className="mini" onClick={() => onOpenStock?.(r.etfCode, r.etfName)}>
                       买/看 {r.etfCode}
                     </button>
+                    <button
+                      type="button"
+                      className="mini"
+                      title="期货主连 vs 对标 ETF · 1 分钟同锚对照"
+                      onClick={() => setChart({ kind: 'futures', key: String(r.code).replace('nf_', ''), title: `${r.name} vs ${r.etfName}` })}
+                    >
+                      📈 分钟对照
+                    </button>
                   </td>
                 </tr>
               ))}
@@ -209,6 +316,15 @@ export default function CrossMarketPage({ onOpenStock }) {
                     {r.etfPct != null && (
                       <small className={pctCls(r.etfPct)} style={{ marginLeft: 5 }}>{fmtPct(r.etfPct)}</small>
                     )}
+                    <button
+                      type="button"
+                      className="mini"
+                      style={{ marginLeft: 5 }}
+                      title="币圈永续 vs 对标 ETF · 1 分钟同锚对照"
+                      onClick={() => setChart({ kind: 'crypto', key: r.id, title: `${r.name} vs ${r.etfName}` })}
+                    >
+                      📈
+                    </button>
                   </td>
                   <td className="muted" style={{ fontSize: 11.5 }}>{r.aMap}</td>
                 </tr>
@@ -246,6 +362,8 @@ export default function CrossMarketPage({ onOpenStock }) {
           ))}
         </div>
       </details>
+
+      {chart && <MinLineChartModal spec={chart} onClose={() => setChart(null)} />}
     </div>
   );
 }
