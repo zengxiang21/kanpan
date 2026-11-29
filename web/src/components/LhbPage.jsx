@@ -1,7 +1,4 @@
-﻿// 游资龙虎榜：任意日期回看（东财数据中心，T+1 口径）· 知名游资识别 · 净买排序 · 规则点评
-// 2026-11-08 参考彪哥财经 dragon-tiger 页重构布局：
-//   顶部双卡（净买总额 + 最活跃游资 Top3）+ 桌面表格（股票|涨跌|席位标签|买入|净买|点评）+ 手机卡片
-//   席位标签 = known 游资红标 / 机构蓝标 / 无识别灰标"普通席位"
+﻿// 游资龙虎榜 v2：每日龙虎榜首屏直出，多日游资热榜与席位胜率切换 Tab 独立查看
 import { useEffect, useState } from 'react';
 import { fmtPct, pctCls } from '../lib/format.js';
 import { api } from '../lib/api.js';
@@ -11,20 +8,16 @@ const amt = (v) => {
   const s = Number(v);
   if (!Number.isFinite(s)) return '--';
   const a = Math.abs(s);
-  const t = a >= 1e8 ? (s / 1e8).toFixed(2) + '亿' : a >= 1e4 ? (s / 1e4).toFixed(1) + '万' : s.toFixed(0);
-  return t;
+  return a >= 1e8 ? `${(s / 1e8).toFixed(2)}亿` : a >= 1e4 ? `${(s / 1e4).toFixed(1)}万` : s.toFixed(0);
 };
-const amtSigned = (v) => {
-  const s = Number(v);
-  return Number.isFinite(s) ? (s >= 0 ? '+' : '') + amt(s) : '--';
+const amtSigned = (v) => (Number.isFinite(Number(v)) ? `${Number(v) >= 0 ? '+' : ''}${amt(v)}` : '--');
+const shortSeat = (n) => {
+  if (!n) return '—';
+  const t = String(n).replace(/(证券股份?有限公司|证券有限公司|证券有限责任公司)/g, '');
+  return t.length > 20 ? `${t.slice(0, 9)}…${t.slice(-8)}` : t;
 };
-const clsOf = (v) => {
-  const s = Number(v);
-  if (!Number.isFinite(s) || s === 0) return 'muted';
-  return s > 0 ? 'up' : 'down';
-};
+const clsOf = (v) => (!Number.isFinite(Number(v)) || Number(v) === 0 ? 'muted' : Number(v) > 0 ? 'up' : 'down');
 
-/** 席位标签组：known 游资红标 / "机构" 蓝标 / 空数组灰标"普通席位" */
 function SeatTags({ names }) {
   const list = names.length > 0 ? names : ['普通席位'];
   return (
@@ -40,111 +33,178 @@ function SeatTags({ names }) {
   );
 }
 
-/** 游资点评块（等价彪哥 ai_comment）：席位结论 + 承接/分歧提示 */
-function DragonComment({ st }) {
-  const txt = st.comment || '资金席位已完成复核，明日关注承接强度、板块持续性与分歧风险。';
-  return (
-    <div style={{ background: 'var(--panel2)', borderRadius: 6, padding: '5px 8px', marginTop: 4 }}>
-      <div className="muted" style={{ fontSize: 9, fontWeight: 700 }}>游资点评</div>
-      <div style={{ fontSize: 11, lineHeight: 1.5, marginTop: 2, color: 'var(--text)' }}>{txt}</div>
-    </div>
-  );
+function prevWeekday(iso) {
+  const d = new Date(iso + 'T12:00:00Z');
+  do { d.setUTCDate(d.getUTCDate() - 1); } while (d.getUTCDay() === 0 || d.getUTCDay() === 6);
+  return d.toISOString().slice(0, 10);
 }
 
-// 默认查询日：优先最近一个交易日（周末/节假日用周五）
 function defaultDate() {
-  const d = new Date(new Date().getTime() + 8 * 3600 * 1000); // 北京
+  const d = new Date(Date.now() + 8 * 3600 * 1000);
   const dow = d.getUTCDay();
-  if (dow === 1) d.setUTCDate(d.getUTCDate() - 3); // 周一 → 上周五
-  else if (dow === 0) d.setUTCDate(d.getUTCDate() - 2); // 周日 → 周五
-  else d.setUTCDate(d.getUTCDate() - 1); // 其余 → 昨日
+  const bjMin = d.getUTCHours() * 60 + d.getUTCMinutes();
+  // 工作日 17:30 后龙虎榜已公布，默认看今日；其余时间默认看上一交易日
+  if (dow >= 1 && dow <= 5 && bjMin >= 17 * 60 + 30) return d.toISOString().slice(0, 10);
+  d.setUTCDate(d.getUTCDate() - (dow === 1 ? 3 : dow === 0 ? 2 : 1));
   return d.toISOString().slice(0, 10);
 }
 
 export default function LhbPage({ onOpenStock, onWatch }) {
+  const [tab, setTab] = useState('daily'); // daily | seats
   const [date, setDate] = useState(defaultDate());
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(false);
   const [err, setErr] = useState(null);
-  const load = (d) => {
+  const [hot, setHot] = useState(null);
+  const [seatStats, setSeatStats] = useState(null);
+
+  const load = (d, allowFallback = false) => {
     setLoading(true);
     setErr(null);
     api('lhbdetail?date=' + d.replace(/-/g, ''))
-      .then((x) => setData(x && x.stocks ? x : null))
-      .catch(() => setErr('加载失败，重试'))
+      .then((x) => {
+        if (allowFallback && (!x?.stocks || x.stocks.length === 0)) {
+          const prev = prevWeekday(d);
+          setDate(prev);
+          return;
+        }
+        setData(x && x.stocks ? x : null);
+      })
+      .catch(() => setErr('加载失败'))
       .finally(() => setLoading(false));
   };
-  useEffect(() => { load(date); }, [date]);
-  const WD = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
-  const wd = (d) => { try { return WD[new Date(d + 'T12:00:00+08:00').getUTCDay()]; } catch { return ''; } };
+  useEffect(() => { load(date, date === defaultDate()); }, [date]);
+  useEffect(() => {
+    api('lhbhot?days=6').then((x) => x && x.seats !== undefined && setHot(x)).catch(() => {});
+    api('lhbseatstats').then((x) => x && x.seats && setSeatStats(x)).catch(() => {});
+  }, []);
 
   return (
     <div className="lhbpage">
-      <div className="toolbar" style={{ flexWrap: 'wrap', gap: 6 }}>
-        <input type="date" className="date-select" value={date} max={new Date().toLocaleDateString('sv-SE', { timeZone: 'Asia/Shanghai' })} onChange={(e) => e.target.value && setDate(e.target.value)} title="回看任意历史龙虎榜（东财数据中心，保留多年）" />
-        <button className="mini" onClick={() => load(date)}>刷新</button>
-        {loading && <span className="muted" style={{ fontSize: 11 }}>加载中（营业部明细较多）…</span>}
+      <div className="toolbar" style={{ flexWrap: 'wrap', gap: 6, marginBottom: 10 }}>
+        <button className={`mini ${tab === 'daily' ? 'active-mini' : ''}`} onClick={() => setTab('daily')}>🐉 每日龙虎榜</button>
+        <button className={`mini ${tab === 'seats' ? 'active-mini' : ''}`} onClick={() => setTab('seats')}>🔥 游资热榜与胜率</button>
+        <span className="flex-sp" />
+        {tab === 'daily' && (
+          <>
+            <input type="date" className="date-select" value={date} max={new Date().toLocaleDateString('sv-SE', { timeZone: 'Asia/Shanghai' })}
+              onChange={(e) => e.target.value && setDate(e.target.value)} />
+            <button className="mini" onClick={() => load(date)}>刷新</button>
+            {loading && <span className="muted" style={{ fontSize: 11 }}>加载中…</span>}
+          </>
+        )}
       </div>
 
-      {err && <div className="empty">{err}{date === defaultDate() ? '' : ' · 试昨天或更早'}</div>}
-
-      {data && (
+      {tab === 'daily' && (
         <>
-          {/* ===== 顶部双卡：净买总额 + 最活跃游资 Top3（彪哥 dragon-tiger 同款） ===== */}
-          <div className="cards" style={{ marginBottom: 8 }}>
-            <div className="card">
-              <div className="k">龙虎榜净买总额</div>
-              <div className={`v ${(data.totals.netBuy || 0) >= 0 ? "up" : "down"}`} style={{ fontSize: 22 }}>{data.totals.netBuy >= 0 ? "+" : ""}{data.totals.netBuy} 亿</div>
-              <div className="note">{data.totals.count} 只上榜个股 · 统计全榜席位</div>
-            </div>
-            <div className="card wide-card">
-              <div className="k">最活跃游资 Top 3（当日净额）</div>
-              <div style={{ display: "grid", gap: 4, marginTop: 4, gridTemplateColumns: "repeat(3, 1fr)" }}>
-                {(data.totals.topSeats || []).length
-                  ? data.totals.topSeats.map((t, i) => (
-                    <div key={t.label} style={{ background: "rgba(240,136,62,.08)", borderRadius: 6, padding: "4px 8px" }}>
-                      <div className="muted" style={{ fontSize: 10 }}>#{i + 1}</div>
-                      <div style={{ fontWeight: 800, fontSize: 13, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{t.label}</div>
-                      <div style={{ fontSize: 11 }} className={t.net >= 0 ? "up" : "down"}>{t.stocks} 股 · 净{t.net >= 0 ? "买" : "卖"} {Math.abs(t.net)} 亿</div>
-                    </div>
-                  ))
-                  : <span className="muted">暂无知名游资上榜</span>}
+          {err && <div className="empty">{err}</div>}
+          {data && (
+            <>
+              <div className="cards" style={{ marginBottom: 10 }}>
+                <div className="card">
+                  <div className="k">净买总额</div>
+                  <div className={`v ${(data.totals.netBuy || 0) >= 0 ? 'up' : 'down'}`} style={{ fontSize: 20 }}>
+                    {data.totals.netBuy >= 0 ? '+' : ''}{data.totals.netBuy} 亿
+                  </div>
+                  <div className="note">{data.totals.count} 只上榜</div>
+                </div>
+                <div className="card wide-card">
+                  <div className="k">当日最活跃游资 Top3</div>
+                  <div style={{ display: 'grid', gap: 6, marginTop: 4, gridTemplateColumns: 'repeat(3, 1fr)' }}>
+                    {(data.totals.topSeats || []).length ? data.totals.topSeats.map((t, i) => (
+                      <div key={t.label} style={{ background: 'rgba(240,136,62,.08)', borderRadius: 6, padding: '4px 8px' }}>
+                        <div style={{ fontWeight: 700, fontSize: 12, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>#{i + 1} {t.label}</div>
+                        <div style={{ fontSize: 11 }} className={t.net >= 0 ? 'up' : 'down'}>{t.stocks}股 · 净{t.net >= 0 ? '买' : '卖'}{Math.abs(t.net)}亿</div>
+                      </div>
+                    )) : <span className="muted">暂无知名游资</span>}
+                  </div>
+                </div>
               </div>
-            </div>
-          </div>
-          <div className="hint" style={{ marginBottom: 8 }}>
-            净买 = 买入 − 卖出（龙虎榜营业部口径）· 红标 = 已知游资 · 蓝标 = 机构 · 数据为收盘后口径，T 日榜晚间更新
-          </div>
 
-          {/* ===== 桌面表格（彪哥同款列序） ===== */}
-          <table className="tbl compact">
-            <thead>
-              <tr><th style={{ width: "13%" }}>股票</th><th style={{ width: "8%" }}>今日涨跌</th><th style={{ width: "17%" }}>席位</th><th style={{ width: "9%", textAlign: "right" }}>买入金额</th><th style={{ width: "9%", textAlign: "right" }}>净买入</th><th>上榜原因 · 游资点评</th><th></th></tr>
-            </thead>
-            <tbody>
-              {(data.stocks || []).map((st) => (
-                <tr key={st.code + (st.reason || "")}>
-                  <td className="name">
-                    <span className="name-link" onClick={() => onOpenStock(st.code, st.name)}>{st.name}</span><small>{st.code}</small>
-                    {(() => { const dv = devTag(st); return dv ? <em className={"yd-badge " + dv.cls} style={{ marginLeft: 4 }} title={ydTitle(st)}>⚠{dv.text}</em> : null; })()}
-                  </td>
-                  <td className={`bold ${pctCls(st.pct)}`}>{st.pct != null ? fmtPct(st.pct) : "--"}</td>
-                  <td><SeatTags names={st.famous || []} /></td>
-                  <td style={{ textAlign: "right", color: "var(--muted)" }}>{amt(st.buy)}</td>
-                  <td className={`bold ${clsOf(st.netBuy)}`} style={{ textAlign: "right" }}>{amtSigned(st.netBuy)}</td>
-                  <td style={{ maxWidth: 380 }}>
-                    <div className="muted" style={{ fontSize: 10, marginBottom: 2 }}>{st.reason}</div>
-                    <DragonComment st={st} />
-                  </td>
-                  <td><button className="mini" onClick={() => onWatch(st.code, st.name)}>+自选</button></td>
-                </tr>
-              ))}
-              {(!data.stocks || !data.stocks.length) && <tr><td colSpan={7} className="empty">该日无龙虎榜数据</td></tr>}
-            </tbody>
-          </table>
+              <div className="panel">
+                <table className="tbl compact">
+                  <thead>
+                    <tr><th>股票</th><th>涨跌</th><th>席位</th><th style={{ textAlign: 'right' }}>买入</th><th style={{ textAlign: 'right' }}>净买</th><th>上榜原因 / 点评</th><th></th></tr>
+                  </thead>
+                  <tbody>
+                    {(data.stocks || []).map((st) => {
+                      const dv = devTag(st);
+                      return (
+                        <tr key={st.code + (st.reason || '')}>
+                          <td className="name">
+                            <span className="name-link" onClick={() => onOpenStock(st.code, st.name)}>{st.name}</span><small> {st.code}</small>
+                            {st.resonance && <em className="yd-badge yd-severe" style={{ marginLeft: 4 }}>🤝机游</em>}
+                            {dv && <em className={`yd-badge ${dv.cls}`} style={{ marginLeft: 4 }} title={ydTitle(st)}>⚠{dv.text}</em>}
+                          </td>
+                          <td className={`bold ${pctCls(st.pct)}`}>{st.pct != null ? fmtPct(st.pct) : '--'}</td>
+                          <td><SeatTags names={st.famous || []} /></td>
+                          <td style={{ textAlign: 'right' }} className="muted">{amt(st.buy)}</td>
+                          <td className={`bold ${clsOf(st.netBuy)}`} style={{ textAlign: 'right' }}>{amtSigned(st.netBuy)}</td>
+                          <td style={{ maxWidth: 340, fontSize: 11 }}>
+                            <div className="muted" style={{ fontSize: 10 }}>{st.reason}</div>
+                            {st.comment && <div style={{ marginTop: 2 }}>{st.comment}</div>}
+                          </td>
+                          <td><button className="mini" onClick={() => onWatch(st.code, st.name)}>+自选</button></td>
+                        </tr>
+                      );
+                    })}
+                    {!data.stocks?.length && <tr><td colSpan={7} className="empty">该日无龙虎榜数据</td></tr>}
+                  </tbody>
+                </table>
+              </div>
+            </>
+          )}
+          {!data && !loading && !err && <div className="empty">加载中…</div>}
         </>
       )}
-      {!data && !loading && !err && <div className='empty'>加载中…</div>}
+
+      {tab === 'seats' && (
+        <>
+          {hot && hot.dayCount > 0 && (
+            <div className="panel" style={{ marginBottom: 10 }}>
+              <h3>🔥 近 {hot.dayCount} 日席位净额榜<span className="page-tag">净买 &gt;3000万 · 剔除陆股通</span></h3>
+              <div className="row2">
+                <table className="tbl compact">
+                  <thead><tr><th>净买入 Top</th><th>净买</th><th>次数</th></tr></thead>
+                  <tbody>
+                    {(hot.topBuy || []).map((a) => (
+                      <tr key={a.seat}><td className="name">{shortSeat(a.seat)}</td><td className="up bold">+{(a.net / 1e8).toFixed(2)}亿</td><td className="muted">{a.stocks}</td></tr>
+                    ))}
+                  </tbody>
+                </table>
+                <table className="tbl compact">
+                  <thead><tr><th>净卖出 Top</th><th>净卖</th><th>次数</th></tr></thead>
+                  <tbody>
+                    {(hot.topSell || []).map((a) => (
+                      <tr key={a.seat}><td className="name">{shortSeat(a.seat)}</td><td className="down bold">{(a.net / 1e8).toFixed(2)}亿</td><td className="muted">{a.stocks}</td></tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+
+          {seatStats && seatStats.seats.length > 0 && (
+            <div className="panel">
+              <h3>🎯 席位次日胜率榜<span className="page-tag">{seatStats.days} 日 · {seatStats.events} 笔回填</span></h3>
+              <table className="tbl compact">
+                <thead><tr><th>席位</th><th>出手</th><th>次日胜率</th><th>均收</th><th>近5次</th></tr></thead>
+                <tbody>
+                  {seatStats.seats.slice(0, 15).map((g) => (
+                    <tr key={g.seat}>
+                      <td className="name">{shortSeat(g.seat)}</td>
+                      <td className="muted">{g.events}</td>
+                      <td className={g.winRate >= 50 ? 'up bold' : 'down bold'}>{g.winRate}%</td>
+                      <td className={g.avg >= 0 ? 'up' : 'down'}>{g.avg >= 0 ? '+' : ''}{g.avg}%</td>
+                      <td className="muted" style={{ fontSize: 11 }}>{g.recent5.map((v) => (v >= 0 ? '+' : '') + v).join(' / ')}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </>
+      )}
     </div>
   );
 }

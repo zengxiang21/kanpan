@@ -61,10 +61,13 @@ async function fetchTrendsAny(secid, txSymbol, ndays = 5) {
       emTrendsBreaker.fails = 0;
       if (r.length) return r;
     } catch {
-      emTrendsBreaker.fails++;
-      if (emTrendsBreaker.fails >= 2) {
-        emTrendsBreaker.downUntil = Date.now() + 10 * 60_000;
-        console.warn('[etfminute] 东财 trends2 熔断 10 分钟 → 切新浪');
+      if (Date.now() >= emTrendsBreaker.downUntil) {
+        emTrendsBreaker.fails++;
+        if (emTrendsBreaker.fails >= 2) {
+          emTrendsBreaker.downUntil = Date.now() + 10 * 60_000;
+          emTrendsBreaker.fails = 0;
+          console.warn('[etfminute] 东财 trends2 熔断 10 分钟 → 切新浪');
+        }
       }
     }
   }

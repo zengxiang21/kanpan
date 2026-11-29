@@ -33,15 +33,14 @@ const EXTREMES_CACHE = { at: 0, data: null };
 const EXTREMES_TTL = 6 * 3600 * 1000;
 
 async function fetchLongHistory() {
-  const out = [];
-  for (let pn = 1; pn <= 5; pn++) {
+  const pages = await Promise.all([1, 2, 3, 4, 5].map(async (pn) => {
     const url = `${SUMMARY_API}&columns=ALL&pageNumber=${pn}&pageSize=800&sortColumns=dim_date&sortTypes=-1&source=WEB&client=WEB`;
-    const r = await getJson(url);
-    const rows = r?.result?.data || [];
-    if (!rows.length) break;
-    out.push(...rows);
-  }
-  return out;
+    try {
+      const r = await getJson(url, 6000);
+      return r?.result?.data || [];
+    } catch { return []; }
+  }));
+  return pages.flat();
 }
 
 /** 有序数组的百分位：v 小于其中多少比例的值（0-100） */
@@ -104,8 +103,8 @@ async function getExtremes() {
 const HIGH_LEVERAGE_PCT = 5;   // 个股融资余额占流通比超过此值视为高杠杆筹码
 const MARGIN_CALL_RATIO = 130; // 常见维持担保比例平仓线（%）
 
-async function getJson(url) {
-  const r = await fetch(url, { headers: HEADERS_EM });
+async function getJson(url, timeoutMs = 6500) {
+  const r = await fetch(url, { headers: HEADERS_EM, signal: AbortSignal.timeout(timeoutMs) });
   if (!r.ok) throw new Error(`东财 HTTP ${r.status}`);
   return r.json();
 }
@@ -262,26 +261,41 @@ export async function buildMarginSummary(pages = 30) {
  * @param {string} date YYYY-MM-DD
  * @param {Array} quotes 当日行情 [{code,name,pct,price}]，可为空
  */
+const HEAVY_RAW_CACHE = new Map(); // `${norm}_${n}` -> { at, used, data }
+
 export async function buildMarginHeavy(date, quotes = [], topN = 30) {
   const n = Number.isFinite(Number(topN)) && Number(topN) > 0 ? Math.min(500, Math.floor(Number(topN))) : 30;
   const quoteList = (quotes && quotes.length) ? quotes : [];
 
-  // 东财两融明细是 T+1，请求「今天」通常没数据；最多往前找 5 个自然日
+  // 东财两融明细是 T+1，加 30 分钟内存缓存 + 首选最近有效日（原每次请求都串行探测 5 天导致 /api/leek 超时）
   let used = null;
   let data = [];
   const norm = normDate(date);
-  const base = norm ? new Date(`${norm}T00:00:00Z`) : null;
-  const startOk = base != null && !Number.isNaN(base.getTime());
-  for (let back = 0; back < 5; back++) {
-    const d = startOk
-      ? new Date(base.getTime() - back * 86400000).toISOString().slice(0, 10)
-      : (norm || String(date || '').slice(0, 10));
-    try {
-      const url = `${DETAIL_API}&columns=ALL&filter=(DATE%3D%27${d}%27)&pageNumber=1&pageSize=${n}&sortColumns=RZYE&sortTypes=-1&source=WEB&client=WEB`;
-      const r = await getJson(url);
-      const rows = r?.result?.data || [];
-      if (rows.length) { used = d; data = rows; break; }
-    } catch { /* 该日无数据，继续往前 */ }
+  const cacheKey = `${norm || 'latest'}_${n}`;
+  const hit = HEAVY_RAW_CACHE.get(cacheKey);
+  if (hit && Date.now() - hit.at < 30 * 60_000) {
+    used = hit.used;
+    data = hit.data;
+  } else {
+    const base = norm ? new Date(`${norm}T00:00:00Z`) : null;
+    const startOk = base != null && !Number.isNaN(base.getTime());
+    for (let back = 0; back < 5; back++) {
+      const d = startOk
+        ? new Date(base.getTime() - back * 86400000).toISOString().slice(0, 10)
+        : (norm || String(date || '').slice(0, 10));
+      try {
+        const url = `${DETAIL_API}&columns=ALL&filter=(DATE%3D%27${d}%27)&pageNumber=1&pageSize=${n}&sortColumns=RZYE&sortTypes=-1&source=WEB&client=WEB`;
+        const r = await getJson(url, 5500);
+        const rows = r?.result?.data || [];
+        if (rows.length) { used = d; data = rows; break; }
+      } catch { /* 该日无数据，继续往前 */ }
+    }
+    if (used && data.length) {
+      HEAVY_RAW_CACHE.set(cacheKey, { at: Date.now(), used, data });
+    } else if (hit) {
+      used = hit.used;
+      data = hit.data;
+    }
   }
   if (!used) return { date: norm || String(date || '').slice(0, 10), rows: [] };
 

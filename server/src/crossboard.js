@@ -16,7 +16,8 @@ import { riskOf } from './riskgate.js';
 export function boardOf(code) {
   const c = String(code || '');
   if (c.startsWith('300') || c.startsWith('301')) return '20cm';
-  if (c.startsWith('688')) return '30cm';
+  if (c.startsWith('688') || c.startsWith('689')) return '20cm';
+  if (/^(4|8|92)/.test(c)) return '30cm';
   return '10cm';
 }
 
@@ -76,6 +77,63 @@ export function buildCrossBoardLeaders(sweepRows, dirs, topN = 3) {
       reason: dirTopBoard === '10cm'
         ? `主线由 10cm 主板（${d.top || '-'}）带领，同题材 20cm/30cm 弹性更大，注意高波动龙头`
         : `主线已由 ${dirTopBoard}（${d.top || '-'}）带领，同题材其余高弹性票可作替补`,
+      leaders,
+    });
+  });
+  return out;
+}
+
+
+/**
+ * 纯竞价口径的 20cm/30cm 同题材龙头（严格从 9:25 竞价快照 rows 提取，绝不混入盘中/收盘行情）
+ */
+export function buildCrossBoardFromAuctionRows(auctionRows, dirs, topN = 3) {
+  const rows = Array.isArray(auctionRows) ? auctionRows : [];
+  if (!rows.length || !dirs?.length) return [];
+
+  const byDir = new Map();
+  for (const r of rows) {
+    const b = boardOf(r.code);
+    if (b === '10cm') continue;
+    const dir = r.direction || industryOf(r.code);
+    if (!dir || !Number.isFinite(r.gap)) continue;
+    if (!byDir.has(dir)) byDir.set(dir, []);
+    byDir.get(dir).push(r);
+  }
+
+  const out = [];
+  dirs.slice(0, topN).forEach((d, i) => {
+    const cands = byDir.get(d.direction) || [];
+    if (!cands.length) return;
+    const leaders = cands
+      .filter((r) => !riskOf(r).pass)
+      .map((r) => ({
+        code: r.code,
+        name: r.name,
+        board: boardOf(r.code),
+        pct: +r.gap.toFixed(2),
+        price: r.price ?? null,
+        amountYi: Number.isFinite(r.amount) ? +(r.amount / 1e8).toFixed(2) : null,
+        volRatio: null,
+        turnover: r.openTurnoverPct ?? null,
+        leaderScore: Math.round(r.gap * 2 + Math.min(30, (r.amount || 0) / 1e8 * 6) + (r.score || 0) * 0.2),
+      }))
+      .sort((a, b) => b.leaderScore - a.leaderScore)
+      .slice(0, 2);
+    if (!leaders.length) return;
+    const dirTopBoard = d.topCode ? boardOf(d.topCode) : '10cm';
+    out.push({
+      direction: d.direction,
+      dirRank: i + 1,
+      dirStrength: d.strength,
+      dirCount: d.count,
+      dirAvgGap: d.avgGap,
+      dirTop: d.top || null,
+      dirTopBoard,
+      source: 'auction',
+      reason: dirTopBoard === '10cm'
+        ? `竞价主线由 10cm 主板（${d.top || '-'}）带领，同题材 20cm/30cm 竞价弹性龙头`
+        : `竞价主线已由 ${dirTopBoard}（${d.top || '-'}）带领，同题材竞价高弹性替补`,
       leaders,
     });
   });

@@ -10,6 +10,8 @@ import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const CFG = path.join(__dirname, '..', 'data', 'push.json');
+const LOG_FILE = path.join(__dirname, '..', 'data', 'push-log.json');
+const STATE_FILE = path.join(__dirname, '..', 'data', 'push-state.json');
 
 // 默认关闭；用户填 key 后把 enabled 置 true 即自动开启
 const DEFAULT = {
@@ -21,7 +23,7 @@ const DEFAULT = {
   pushplusChannel: 'wechat',        // wechat=微信公众号 / 企业微信 / 钉钉 等由 pushplus 决定
   group: 'kanpan',                  // Bark 消息分组
   minGapSec: 300,                   // 两条推送最小间隔（秒），critical 可突破
-  dailyMax: 15,                     // 每日推送上限，critical 最多溢出 5 条
+  dailyMax: 12,                     // 每日推送上限（严控防刷屏），critical 最多溢出 4 条
   quietStart: 1350,                 // 静默开始（北京分钟）22:30
   quietEnd: 525,                    // 静默结束 08:45（竞价 9:15 前已结束）
 };
@@ -82,17 +84,19 @@ export function setPushConfig(patch) {
 
 // ---------- 节流：分级 + 最小间隔 + 每日上限 + 静默时段 ----------
 // 纯函数便于离线验证；st = { lastAt, dayKey, todayCount } 由模块内维护
-export function shouldPush(priority, now, st, cfg) {
+export function shouldPush(priority, now, st, cfg, opts = {}) {
   const p = priority === 'critical' || priority === 'normal' ? priority : 'low';
   if (p === 'low') return { ok: false, reason: 'low-priority' };
-  // 静默时段（北京时间）：nowMin >= quietStart 或 < quietEnd
-  const bjMin = Number(new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Shanghai', hour: '2-digit', minute: '2-digit', hour12: false })
-    .format(new Date(now)).split(':').reduce((h, m) => Number(h) * 60 + Number(m)));
-  if (bjMin >= (cfg.quietStart ?? 1350) || bjMin < (cfg.quietEnd ?? 525)) return { ok: false, reason: 'quiet-hours' };
+  // 静默时段（北京时间）：nowMin >= quietStart 或 < quietEnd；bypassQuiet=true 允许外盘/巨鲸夜间直推
+  if (!opts.bypassQuiet) {
+    const bjMin = Number(new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Shanghai', hour: '2-digit', minute: '2-digit', hour12: false })
+      .format(new Date(now)).split(':').reduce((h, m) => Number(h) * 60 + Number(m)));
+    if (bjMin >= (cfg.quietStart ?? 1350) || bjMin < (cfg.quietEnd ?? 525)) return { ok: false, reason: 'quiet-hours' };
+  }
   const dayKey = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai' }).format(new Date(now));
   const count = st.dayKey === dayKey ? st.todayCount : 0;
-  if (count >= (cfg.dailyMax ?? 15)) {
-    if (p === 'critical' && count < (cfg.dailyMax ?? 15) + 5) return { ok: true, reason: 'critical-overflow' };
+  if (count >= (cfg.dailyMax ?? 12)) {
+    if (p === 'critical' && count < (cfg.dailyMax ?? 12) + 4) return { ok: true, reason: 'critical-overflow' };
     return { ok: false, reason: 'daily-limit' };
   }
   const gap = (cfg.minGapSec ?? 300) * 1000;
@@ -100,7 +104,35 @@ export function shouldPush(priority, now, st, cfg) {
   return { ok: true, reason: p === 'critical' ? 'critical' : 'normal' };
 }
 
-const pushSt = { lastAt: 0, dayKey: '', todayCount: 0 };
+const pushSt = (() => {
+  try {
+    if (fs.existsSync(STATE_FILE)) {
+      const s = JSON.parse(fs.readFileSync(STATE_FILE, 'utf8'));
+      return { lastAt: Number(s.lastAt || 0), dayKey: String(s.dayKey || ''), todayCount: Number(s.todayCount || 0) };
+    }
+  } catch { /* ignore */ }
+  return { lastAt: 0, dayKey: '', todayCount: 0 };
+})();
+
+const recentSentTitles = new Map(); // normTitle -> ts（30分钟全局防重推）
+let pushLog = (() => {
+  try {
+    const arr = JSON.parse(fs.readFileSync(LOG_FILE, 'utf8'));
+    return Array.isArray(arr) ? arr.slice(0, 100) : [];
+  } catch { return []; }
+})();
+
+function persistPushState(entry) {
+  try {
+    fs.mkdirSync(path.dirname(STATE_FILE), { recursive: true });
+    fs.writeFileSync(STATE_FILE, JSON.stringify(pushSt));
+    if (entry) {
+      pushLog.unshift(entry);
+      if (pushLog.length > 100) pushLog = pushLog.slice(0, 100);
+      fs.writeFileSync(LOG_FILE, JSON.stringify(pushLog));
+    }
+  } catch { /* ignore */ }
+}
 
 function barkUrl(cfg, title, body, url, priority) {
   const base = (cfg.barkServer || 'https://api.day.app').replace(/\/+$/, '');
@@ -132,13 +164,14 @@ async function sendBark(cfg, title, body, url, priority) {
       method: 'POST',
       headers: { 'Content-Type': 'application/json; charset=utf-8' },
       body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(6000),
     });
     let msg = '';
     try { const j = await r.json(); msg = j?.message || ''; } catch { /* 忽略解析 */ }
     if (r.ok) return { ok: true, status: r.status, provider: 'bark', message: msg };
   } catch { /* POST 失败走 GET 兜底 */ }
   const u = barkUrl(cfg, title, body, url, priority);
-  const r2 = await fetch(u, { method: 'GET' });
+  const r2 = await fetch(u, { method: 'GET', signal: AbortSignal.timeout(6000) });
   let msg2 = '';
   try { const j2 = await r2.json(); msg2 = j2?.message || ''; } catch { /* 忽略解析 */ }
   return { ok: r2.ok, status: r2.status, provider: 'bark', message: msg2, degraded: true };
@@ -163,20 +196,39 @@ async function sendPushplus(cfg, title, body, url) {
 
 // 统一入口：纪律/预警命中即调用。失败静默，绝不抛到行情主流程。
 // force: 手动测试用，跳过节流但仍尊重 enabled/key 配置
-export async function sendPush({ title, body, url, priority = 'normal', force = false } = {}) {
+export async function sendPush({ title, body, url, priority = 'normal', force = false, bypassQuiet = false } = {}) {
   const cfg = loadConfig();
   if (!cfg.enabled) return { skipped: true, reason: 'disabled' };
   if (cfg.provider === 'bark' && !cfg.barkKey) return { skipped: true, reason: 'no-bark-key' };
   if (cfg.provider === 'pushplus' && !cfg.pushplusToken) return { skipped: true, reason: 'no-pushplus-token' };
   if (!force) {
-    const gate = shouldPush(priority, Date.now(), pushSt, cfg);
+    // 全局 30 分钟同标题/同内容防重推
+    const normSig = `${String(title || '').trim()}|${String(body || '').slice(0, 40).trim()}`.toLowerCase();
+    const prevTs = recentSentTitles.get(normSig) || 0;
+    if (Date.now() - prevTs < 30 * 60_000) return { skipped: true, reason: 'duplicate' };
+
+    const gate = shouldPush(priority, Date.now(), pushSt, cfg, { bypassQuiet });
     if (!gate.ok) return { skipped: true, reason: gate.reason };
+    recentSentTitles.set(normSig, Date.now());
+    if (recentSentTitles.size > 200) {
+      const first = recentSentTitles.keys().next().value;
+      recentSentTitles.delete(first);
+    }
   }
-  // 记账（通过闸门的才算当日量与间隔）
-  const dayKey = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai' }).format(new Date());
+  // 记账并落盘（重启不丢每日计数，彻底防重推）
+  const now = Date.now();
+  const dayKey = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai' }).format(new Date(now));
   if (pushSt.dayKey !== dayKey) { pushSt.dayKey = dayKey; pushSt.todayCount = 0; }
   pushSt.todayCount++;
-  pushSt.lastAt = Date.now();
+  pushSt.lastAt = now;
+  persistPushState({
+    time: new Date(now).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false }),
+    ts: now,
+    priority,
+    force: !!force,
+    title: String(title || '').slice(0, 80),
+    body: String(body || '').slice(0, 140),
+  });
   try {
     if (cfg.provider === 'bark') return await sendBark(cfg, title, body, url, priority);
     if (cfg.provider === 'pushplus') return await sendPushplus(cfg, title, body, url);

@@ -9,6 +9,7 @@
 //
 // 数据：涨停池（首封时间/封单/连板/炸板数）+ 全市场快照（换手/市值）
 import { buildVolRatioMap, volMetricOf, volFields } from './volmetrics.js';
+import { riskOf } from './riskgate.js';
 
 const TOP_N = 6;
 const MIN_SCORE = 55;
@@ -114,6 +115,7 @@ export function buildLianbanPicks(state) {
     const turnover = z.turnover ?? sweep?.turnover ?? null;
     const floatCap = z.floatCap ?? sweep?.floatCap ?? null;
     const isST = /ST/i.test(z.name || '');
+    if (isST || riskOf(z).pass) continue; // 统一排除 ST/退市/业绩暴雷/严重风险（覆盖一进二、高位晋级、炸板回封）
     const base = { ...z, turnover, floatCap };
 
     // ---- 一进二：今日首板（排除 ST：5% 板玩法不同、风险不可比）----
@@ -166,6 +168,7 @@ export function buildLianbanPicks(state) {
     if (ztSet.has(p.code)) continue; // 今日仍涨停的归上面几类
     const sweep = sweepMap.get(p.code);
     if (!sweep || sweep.pct == null || sweep.pct < 5) continue;
+    if (/ST/i.test(p.name || sweep.name || '') || riskOf({ code: p.code, name: p.name || sweep.name }).pass) continue;
     const st = indStats.get(p.industry) || indStats.get(sweep.industry);
     const parts = [`昨日 ${p.lianban || 1} 板断板，今日重新走强 +${sweep.pct.toFixed(1)}%（反包预期）`];
     let score = 40;

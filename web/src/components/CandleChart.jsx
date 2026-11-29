@@ -58,12 +58,16 @@ export default function CandleChart({ code, name, src }) {
 
   const maPath = (arr, color) => arr.map((v, i) => v == null ? null : `${i === 0 || arr[i - 1] == null ? 'M' : 'L'}${x(i).toFixed(1)},${y(v).toFixed(1)}`).filter(Boolean).join(' ');
 
-  // 悬停：最近蜡烛的十字线 + 价格气泡
-  const onMove = (e) => {
-    const rect = e.currentTarget.getBoundingClientRect();
-    const mx = ((e.clientX - rect.left) / rect.width) * W;
+  // 悬停/触摸：最近蜡烛的十字线 + 价格气泡
+  const pickAtClientX = (el, clientX) => {
+    const rect = el.getBoundingClientRect();
+    const mx = ((clientX - rect.left) / rect.width) * W;
     const idx = Math.max(0, Math.min(n - 1, Math.floor((mx - PADL) / bw)));
     setHover(idx);
+  };
+  const onMove = (e) => pickAtClientX(e.currentTarget, e.clientX);
+  const onTouch = (e) => {
+    if (e.touches?.[0]) pickAtClientX(e.currentTarget, e.touches[0].clientX);
   };
 
   const fmtVol = (v) => (v >= 1e6 ? (v / 1e6).toFixed(1) + '万手' : Math.round(v / 100) + '手');
@@ -71,21 +75,33 @@ export default function CandleChart({ code, name, src }) {
   const hbPct = hb && hover > 0 ? ((hb[2] / bars[hover - 1][2] - 1) * 100) : null;
   const boxW = 168, boxH = 108;
   const tipLeft = hover != null && x(hover) > W * 0.6;
+  const tipX = hover != null
+    ? Math.max(PADL + 4, Math.min(W - boxW - 4, tipLeft ? x(hover) - boxW - 10 : x(hover) + 10))
+    : PADL + 4;
 
   return (
     <div className="minute-wrap">
-      <div className="minute-legend" style={{ paddingBottom: 6 }}>
-        <span>{name || code} 日K（前复权）</span>
+      <div className="minute-legend" style={{ paddingBottom: 6, gap: 8 }}>
         <span style={{ color: '#f7a354' }}>MA5 {ma5.at(-1)}</span>
         <span style={{ color: '#58a6ff' }}>MA10 {ma10.at(-1)}</span>
         <span style={{ color: '#e3b341' }}>MA20 {ma20.at(-1)}</span>
-        <span className="muted">{bars[0][0]} ~ {bars.at(-1)[0]}</span>
+        <span className="muted" style={{ fontSize: 11 }}>{bars[0][0].slice(5)}~{bars.at(-1)[0].slice(5)}</span>
         <span className="flex-sp" />
-        {[30, 60, 120].map((L) => (
-          <button key={L} className={`mini ${limit === L ? 'active-mini' : ''}`} onClick={() => setLimit(L)}>{L}日</button>
-        ))}
+        <span style={{ display: 'inline-flex', gap: 4 }}>
+          {[30, 60, 120].map((L) => (
+            <button key={L} className={`mini ${limit === L ? 'active-mini' : ''}`} onClick={() => setLimit(L)}>{L}日</button>
+          ))}
+        </span>
       </div>
-      <svg viewBox={`0 0 ${W} ${H}`} className="minute-svg" onMouseMove={onMove} onMouseLeave={() => setHover(null)}>
+      <svg
+        viewBox={`0 0 ${W} ${H}`}
+        className="minute-svg"
+        onMouseMove={onMove}
+        onMouseLeave={() => setHover(null)}
+        onTouchStart={onTouch}
+        onTouchMove={onTouch}
+        onTouchEnd={() => setHover(null)}
+      >
         {[0, 0.25, 0.5, 0.75, 1].map((f, i) => {
           const v = bot + (top - bot) * (1 - f);
           const yy = PADT + f * (chartH - PADT);
@@ -102,7 +118,7 @@ export default function CandleChart({ code, name, src }) {
             <line x1={x(hover)} x2={x(hover)} y1={PADT} y2={PADT + chartH - PADT} stroke="#8b949e" strokeOpacity="0.5" strokeDasharray="3 3" />
             <line x1={PADL} x2={W - PADR} y1={y(hb[2])} y2={y(hb[2])} stroke="#8b949e" strokeOpacity="0.35" strokeDasharray="3 3" />
             <circle cx={x(hover)} cy={y(hb[2])} r="2.5" fill={hb[2] >= hb[1] ? '#ff5252' : '#2ecc8f'} />
-            <g transform={`translate(${tipLeft ? x(hover) - boxW - 10 : x(hover) + 10}, ${PADT + 6})`}>
+            <g transform={`translate(${tipX}, ${PADT + 6})`}>
               <rect width={boxW} height={boxH} rx="6" fill="#0d1117" stroke="#30363d" fillOpacity="0.95" />
               <text x="10" y="18" fontSize="11" fill="#8b949e">{hb[0]}<tspan fill="#e6edf3"> {fmtVol(hb[5])}</tspan></text>
               <text x="10" y="36" fontSize="11" fill="#8b949e">开<tspan fill="#e6edf3"> {hb[1].toFixed(2)}</tspan>　高<tspan fill="#ff5252"> {hb[3].toFixed(2)}</tspan></text>

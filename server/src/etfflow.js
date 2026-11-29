@@ -104,7 +104,10 @@ async function fetchSinaMinute(symbol) {
     if (!vol) continue;
     const hm = String(b.day || '').slice(11, 16);
     if (!/^\d{2}:\d{2}$/.test(hm)) continue;
-    out.push({ time: hm, volYi: +(vol / 1e8).toFixed(3), price: +(+b.close).toFixed(3) });
+    const price = +(+b.close).toFixed(3);
+    const volYi = +(vol / 1e8).toFixed(4);
+    const amtYi = +((vol * (price || 0)) / 1e8).toFixed(4);
+    out.push({ time: hm, volYi, amtYi, price });
   }
   if (!out.length) throw new Error('空分时');
   return out;
@@ -127,7 +130,9 @@ async function fetchTxMinute(symbol) {
   }
   const withDelta = [];
   for (let i = 1; i < out.length; i++) {
-    withDelta.push({ time: out[i].time, volYi: +(((out[i].cumVol - out[i - 1].cumVol) * 100) / 1e8).toFixed(3), price: out[i].price });
+    const volYi = +(((out[i].cumVol - out[i - 1].cumVol) * 100) / 1e8).toFixed(4);
+    const price = out[i].price;
+    withDelta.push({ time: out[i].time, volYi, amtYi: +(volYi * (price || 0)).toFixed(4), price });
   }
   return withDelta;
 }
@@ -138,6 +143,7 @@ async function fetchMinuteAny(symbol) {
   return fetchTxMinute(symbol);
 }
 
+// 统一用成交额（亿元）聚合，避免与日度成交额(亿元)跨单位相除导致放量倍数失真
 export async function buildEtfFlowMinute() {
   const results = await Promise.all(ETF_BASKET.map((e) => fetchMinuteAny(txSym(e.code)).catch(() => null)));
   const byTime = new Map();
@@ -147,39 +153,54 @@ export async function buildEtfFlowMinute() {
     okCount++;
     for (const p of mins) {
       const cur = byTime.get(p.time) || 0;
-      byTime.set(p.time, cur + p.volYi);
+      byTime.set(p.time, cur + (p.amtYi != null ? p.amtYi : p.volYi * (p.price || 1)));
     }
   }
   if (!okCount) return null;
   const times = [...byTime.keys()].sort();
-  const bars = times.map((t) => +byTime.get(t).toFixed(2));
-  return { count: okCount, times, bars };
+  const bars = times.map((t) => +byTime.get(t).toFixed(3));
+  return { count: okCount, times, bars, unit: 'amtYi' };
 }
 
 // ---------- 盘中放量监控（2026-11-07 用户需求：宽基盘中放量提醒，避开开盘/午盘失真窗） ----------
 const MINUTE_SNAP = path.join(__dirname, "..", "data", "etf-minute-snap.json");
 let lastSurgePushAt = 0;
 
-// 收盘后存当日分钟累计序列（供次日同刻对比基准）；15:05 由调度器调用
+// 收盘后存当日分钟序列（单位：亿元；供次日同刻对比基准）；15:05 由调度器调用
 export function saveMinuteSnapshot(date) {
   return buildEtfFlowMinute().then((m) => {
     if (!m || !m.times.length) return null;
-    const payload = { date, savedAt: Date.now(), times: m.times, barsYi: m.bars, totalYi: +m.bars.reduce((a, b) => a + b, 0).toFixed(1) };
+    const payload = { date, unit: 'amtYi', savedAt: Date.now(), times: m.times, barsYi: m.bars, totalYi: +m.bars.reduce((a, b) => a + b, 0).toFixed(1) };
     fs.writeFileSync(MINUTE_SNAP, JSON.stringify(payload));
     return payload;
   }).catch(() => null);
 }
 
-function loadMinuteSnapshot(date) {
+function loadLatestMinuteSnapshot(excludeDate) {
   try {
     const d = JSON.parse(fs.readFileSync(MINUTE_SNAP, "utf8"));
-    return d.date === date ? d : null;
+    if (!d || d.unit !== 'amtYi' || !Array.isArray(d.times) || !d.times.length) return null;
+    if (excludeDate && d.date === excludeDate) return null;
+    if (d.savedAt && Date.now() - d.savedAt > 7 * 86400_000) return null;
+    return d;
   } catch { return null; }
+}
+
+// 计算某快照截至 mins 分钟的累计成交额（修复旧版误取单分钟 barsYi[i] 当累计值的 Bug）
+function cumSnapUntil(snap, mins) {
+  if (!snap?.times?.length || !snap?.barsYi?.length) return null;
+  let sum = 0;
+  for (let i = 0; i < snap.times.length; i++) {
+    const [h, m] = snap.times[i].split(":").map(Number);
+    if (h * 60 + m <= mins) sum += Number(snap.barsYi[i]) || 0;
+    else break;
+  }
+  return sum > 0 ? +sum.toFixed(1) : null;
 }
 
 // 盘中放量检查（交易时段 5 分钟一轮）：
 //   失真窗跳过：9:30-9:40、13:00-13:10 开盘脉冲不评估（用户洞察：开盘/午盘数据失真）
-//   基准 = 昨日同刻累计（分钟快照）或 昨日全天总额×线性进度（粗基准，误差随时间递减）
+//   基准 = 昨日同刻累计（分钟快照，单位亿元）或 昨日全天成交额×线性进度（同为亿元）
 //   倍数 ≥ 2 → 推送「宽基ETF盘中放量」（节流 30 分钟）；附沪深300方向判定护盘/出货
 export async function runIntradaySurgeCheck(yestTotalYi) {
   const now = new Date(new Date().getTime() + 8 * 3600 * 1000);
@@ -195,19 +216,8 @@ export async function runIntradaySurgeCheck(yestTotalYi) {
   const cumTodayYi = +today.bars.reduce((a, b) => a + b, 0).toFixed(1);
   if (cumTodayYi <= 0) return null;
   const todayStr = now.toISOString().slice(0, 10).replace(/-/g, "");
-  const yd = new Date(now.getTime() - 86400000); const yd2 = new Date(now.getTime() - 2 * 86400000);
-  const yestDate = [yd, yd2].map((d) => d.toISOString().slice(0, 10).replace(/-/g, "")).find((d) => loadMinuteSnapshot(d)) || yd.toISOString().slice(0, 10).replace(/-/g, "");
-  const yestSnap = loadMinuteSnapshot(yestDate);
-  let baseYi = null;
-  if (yestSnap && yestSnap.times.length) {
-    let best = 0;
-    for (let i = 0; i < yestSnap.times.length; i++) {
-      const parts = yestSnap.times[i].split(":").map(Number);
-      const ym = parts[0] * 60 + parts[1];
-      if (ym <= mins) best = yestSnap.barsYi[i]; else break;
-    }
-    baseYi = best > 0 ? best : null;
-  }
+  const yestSnap = loadLatestMinuteSnapshot(todayStr);
+  let baseYi = cumSnapUntil(yestSnap, mins);
   if (baseYi == null && yestTotalYi != null) baseYi = +(yestTotalYi * (openMins / 240)).toFixed(1);
   if (!baseYi || baseYi <= 0) return null;
   const mult = +(cumTodayYi / baseYi).toFixed(2);
@@ -243,7 +253,7 @@ export async function getAmountBaseline() { // 导出仅为可测性
 export async function fetchPerEtfMinutes() { // 导出仅为可测性
   const results = await Promise.all(ETF_BASKET.map(async (e) => {
     try {
-      const deltas = await fetchTxMinute(txSym(e.code));
+      const deltas = await fetchMinuteAny(txSym(e.code));
       return { code: e.code, name: e.name, deltas };
     } catch { return null; }
   }));
@@ -307,31 +317,38 @@ export async function buildIntradaySnapshot() {
   const hm = String(Math.floor(mins / 60)).padStart(2, '0') + ':' + String(mins % 60).padStart(2, '0');
   const minute = await buildEtfFlowMinute().catch(() => null);
   const cumYi = minute ? +minute.bars.reduce((a, b) => a + b, 0).toFixed(1) : 0;
-  // 基准：昨日同刻分钟快照 → 线性外推（与推送检测同口径）
+  // 基准：昨日同刻分钟累计（亿元） → 昨日全天成交额线性外推（亿元，与 cumYi 同口径）
   const todayStr = now.toISOString().slice(0, 10).replace(/-/g, "");
-  const yd = new Date(now.getTime() - 86400000), yd2 = new Date(now.getTime() - 2 * 86400000);
-  const yestDate = [yd, yd2].map((d) => d.toISOString().slice(0, 10).replace(/-/g, "")).find((d) => loadMinuteSnapshot(d)) || yd.toISOString().slice(0, 10).replace(/-/g, "");
-  const yestSnap = loadMinuteSnapshot(yestDate);
+  const yestSnap = loadLatestMinuteSnapshot(todayStr);
   let baseYi = null, baseMode = null;
-  if (yestSnap && yestSnap.times.length) {
-    let best = 0;
-    for (let i = 0; i < yestSnap.times.length; i++) {
-      const [h, m] = yestSnap.times[i].split(':').map(Number);
-      if (h * 60 + m <= mins) best = yestSnap.barsYi[i]; else break;
-    }
-    if (best > 0) { baseYi = best; baseMode = '昨日同刻'; }
+  if (yestSnap) {
+    const refMins = phase === 'closed' ? 900 : mins;
+    const best = cumSnapUntil(yestSnap, refMins);
+    if (best > 0) { baseYi = best; baseMode = phase === 'closed' ? '上日全天' : '昨日同刻'; }
   }
   if (baseYi == null) {
     let yestTotal = null;
     try {
       const nat = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'data', 'nationaletf.json'), 'utf8'));
       const ds = Object.keys(nat.days || {}).sort();
-      if (ds.length) { const ld = nat.days[ds.at(-1)]; let tv = ld.turnoverYi ?? ld.turnover; if (tv != null && tv > 100000) tv = +(tv / 1e8).toFixed(1); yestTotal = tv; }
+      // 收盘后对比倒数第 2 天（避免拿今天比今天=1.00x）；盘中对比最近一天
+      const refIdx = phase === 'closed' && ds.length >= 2 ? ds.length - 2 : ds.length - 1;
+      if (refIdx >= 0) {
+        const ld = nat.days[ds[refIdx]];
+        let tv = ld.turnoverYi ?? ld.turnover;
+        if (tv != null && tv > 100000) tv = +(tv / 1e8).toFixed(1);
+        yestTotal = tv;
+      }
     } catch { /* 无存档 */ }
-    if (yestTotal && phase === 'open') {
-      const openMins = mins <= 690 ? mins - 570 : mins - 570 - 90;
-      baseYi = +(yestTotal * (openMins / 240)).toFixed(1);
-      baseMode = '线性外推';
+    if (yestTotal) {
+      if (phase === 'open') {
+        const openMins = mins <= 690 ? mins - 570 : mins - 570 - 90;
+        baseYi = +(yestTotal * (Math.max(1, openMins) / 240)).toFixed(1);
+        baseMode = '线性外推';
+      } else {
+        baseYi = +Number(yestTotal).toFixed(1);
+        baseMode = '上日全天';
+      }
     }
   }
   const mult = baseYi ? +(cumYi / baseYi).toFixed(2) : null;

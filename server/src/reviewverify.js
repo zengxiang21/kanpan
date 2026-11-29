@@ -23,9 +23,19 @@ import { marketPhase } from './state.js';
 
 const shDay = () => new Date().toLocaleDateString('sv-SE', { timeZone: 'Asia/Shanghai' }).replace(/-/g, '');
 
-export async function buildReviewVerify() {
-  const today = shDay();
+export async function buildReviewVerify(date) {
+  const calDay = shDay();
   const dates = reviewDates();                       // 日期降序
+  const ph = marketPhase();
+  // 周末/节假日/盘前未开盘时，若未显式指定 date，且当日既无复盘也无竞价存档（且不在竞价/交易时段），
+  // 自动锚定到最近一个已完成复盘日 dates[0]：
+  // 这样 forward 展示「最新复盘 -> 下一交易日待验证」，retro 展示「上一轮已完成验证」，不会拿周日去判周五预案 0/3 失败。
+  const today = (!date && ph === 'closed' && !reviewByDate(calDay) && !getAuctionByDate(calDay) && dates.length > 0)
+    ? dates[0]
+    : (date || calDay);
+  const isToday = today === calDay;
+  // 午夜后至次日开盘前（ph==='closed' 且锚定在最近交易日 dates[0]），东财实时行情仍保存着该最近交易日的开/收盘价
+  const canUseQuotes = isToday || (!date && ph === 'closed' && dates.length > 0 && today === dates[0]);
   const prevDate = dates.find((d) => d < today) || null; // 上一个交易日（其标的即今日要验证的）
   const prevReview = prevDate ? reviewByDate(prevDate) : null;
   const todayReview = reviewByDate(today);
@@ -33,43 +43,64 @@ export async function buildReviewVerify() {
   // ---- ① retro：昨日复盘 -> 今日竞价（已发生的记分卡）----
   const retroTargets = (prevReview?.tomorrowPlan?.targets || []).slice(0, 6);
   const auction = getAuctionByDate(today);
-  // 2026-11-12 修「昨日验证数据不对」：竞价渐进存档可能停在 9:15:24（竞价刚开始 24 秒，
-  // 东财还在返回昨日收盘价）-> 把「昨日涨幅」当成「今日高开」；且存档只在 /api/auction
-  // 被请求时才刷新/定稿，没人开页面就一直停在陈旧值。
-  // 现用实时行情合成竞价行喂给 evalAuctionRule（规则仍是单一真源，只换数据源）：
-  // 东财量比 q.volRatio（倍）换算到 auctionVolRatio 比例口径（3% 折算线 -> 量比3倍）。
   const quoteMap = new Map();
-  if (retroTargets.length) {
-    const _qs = await getQuotes(retroTargets.map((t) => t.code)).catch(() => []);
+  // 历史存档用日线缺口验证，不拿当前实时行情冒充历史当日竞价；限定 2.5s 超时，绝不因外网抖动拖慢复盘页
+  if (canUseQuotes && retroTargets.length) {
+    const _qs = await Promise.race([
+      getQuotes(retroTargets.map((t) => t.code)).catch(() => []),
+      new Promise((r) => setTimeout(() => r([]), 2500)),
+    ]);
     for (const _q of _qs || []) quoteMap.set(String(_q.code), _q);
   }
   // 竞价定稿存档行：gap=9:25 真竞价涨幅、auctionVolRatio=量强度比率、amount=竞价额
   const rowMap = new Map(((auction && (auction.rows || [])) || []).map((r) => [String(r.code), r]));
-  const dayGap = (code, day) => {
+  const dayBar = (code, day) => {
     const bars = historyState.bars[code] || [];
     const i = bars.findIndex((b) => String(b[0]).replace(/-/g, '') === day);
     if (i < 1) return null;
-    return +((bars[i][1] / bars[i - 1][2] - 1) * 100).toFixed(2);
+    const prevC = bars[i - 1][2];
+    if (!(prevC > 0)) return null;
+    return {
+      gap: +((bars[i][1] / prevC - 1) * 100).toFixed(2),
+      closePct: +((bars[i][2] / prevC - 1) * 100).toFixed(2),
+      closePrice: bars[i][2],
+    };
   };
   const evalTarget = (t) => {
-    // 竞价验证的 gap 必须是 9:25 竞价口径（2026-11-12 用户：新坐标/日发精机实际高开，
-    // 上一版用盘中实时涨幅合成竞价行 → 高开票盘中回落被写成「低开 -4.5% 强转弱」结论全错）。
-    // 优先级：① 9:25 定稿存档 ② 日线开盘缺口（开盘价=集合竞价定价，等于真实竞价涨幅）
-    // ③ 实时行情仅在竞价时段兜底（auction/auction_end 内 q.pct 就是竞价价）；盘中不拿实时涨幅冒充竞价。
+    // 优先级：① 9:25 定稿存档 ② 日线开盘缺口 ③ 当日行情里的真实开盘价 q.open / q.prevClose（开盘价 = 9:25 集合竞价定价！）
+    // 同时附带今日收盘/当前实盘涨跌幅 closePct，让记分卡既看竞价达不达标，也看今天到底赚没赚钱！
     const row = rowMap.get(String(t.code));
-    if (row && Number.isFinite(row.gap)) return evalAuctionRule({ ...row, dataSrc: 'auction' });
-    const dg = dayGap(t.code, today);
-    if (dg != null) return evalAuctionRule({ code: t.code, name: t.name, gap: dg, dataSrc: 'daily' });
-    const _ph = marketPhase();
+    const db = dayBar(t.code, today);
     const q = quoteMap.get(String(t.code));
-    if (q && Number.isFinite(q.pct) && (_ph === 'auction' || _ph === 'auction_end')) {
-      return evalAuctionRule({
+    const closePct = (canUseQuotes && q && Number.isFinite(q.pct))
+      ? +Number(q.pct).toFixed(2)
+      : (db?.closePct ?? null);
+    const closePrice = (canUseQuotes && q && Number.isFinite(q.price))
+      ? +Number(q.price).toFixed(2)
+      : (db?.closePrice ?? null);
+
+    let res;
+    if (row && Number.isFinite(row.gap)) {
+      res = evalAuctionRule({ ...row, dataSrc: 'auction' });
+    } else if (db != null) {
+      res = evalAuctionRule({ code: t.code, name: t.name, gap: db.gap, dataSrc: 'daily' });
+    } else if (canUseQuotes && q && q.open > 0 && q.prevClose > 0) {
+      const openGap = +((q.open / q.prevClose - 1) * 100).toFixed(2);
+      res = evalAuctionRule({
+        code: t.code, name: t.name, gap: openGap,
+        auctionVolRatio: Number.isFinite(q.volRatio) ? +(q.volRatio / 100).toFixed(4) : null,
+        amount: null, dataSrc: 'daily',
+      });
+    } else if (isToday && q && Number.isFinite(q.pct) && (ph === 'auction' || ph === 'auction_end')) {
+      res = evalAuctionRule({
         code: t.code, name: t.name, gap: +q.pct,
         auctionVolRatio: Number.isFinite(q.volRatio) ? +(q.volRatio / 100).toFixed(4) : null,
         amount: q.amount ?? null, dataSrc: 'realtime',
       });
+    } else {
+      res = evalAuctionRule(null);
     }
-    return evalAuctionRule(null);
+    return { ...res, closePct, closePrice };
   };
   const evaluated = retroTargets.map((t) => {
     const res = evalTarget(t);
@@ -93,6 +124,33 @@ export async function buildReviewVerify() {
     note: `今日(${today})复盘选的票 -> 明日(${fwdDay})9:25 竞价定稿后按条件自动验证：低开放弃；高开0-2%观察；高开2-5% 需量强度≥3%且竞价额≥2000万才可上；高开5-7% 强一致可上；>7%/一字不追。`,
   };
 
+  // ---- ③ 剧本命中复核（昨日主推 A/B/C vs 今日实盘实际走出的剧本）----
+  let scenarioCheck = null;
+  if (todayReview?.emotion && prevReview?.tomorrowPlan) {
+    const em = todayReview.emotion;
+    const shPct = (todayReview.market?.indices || []).find((x) => /上证/.test(x.name || ''))?.pct ?? 0;
+    const zr = em.zhaRate ?? 0;
+    const prem = em.premium?.avg ?? 0;
+    const dt = em.dtCount ?? 0;
+    let actualKey = 'B', actualLabel = '剧本 B · 分化/高低切';
+    if (dt >= 25 || (zr >= 0.40 && prem < 0) || shPct <= -1.5) {
+      actualKey = 'C';
+      actualLabel = '剧本 C · 退潮/核按钮防守';
+    } else if (zr < 0.25 && prem >= 2.0 && (em.ztCount || 0) >= 60 && dt <= 10) {
+      actualKey = 'A';
+      actualLabel = '剧本 A · 强承接/主升延续';
+    }
+    const prevPrimary = (prevReview.tomorrowPlan.scenarios || []).find((s) => s.primary) || null;
+    scenarioCheck = {
+      actualKey,
+      actualLabel,
+      predictedKey: prevPrimary?.key || null,
+      predictedLabel: prevPrimary?.tag || null,
+      hit: prevPrimary ? prevPrimary.key === actualKey : null,
+      evidence: `今日上证 ${shPct > 0 ? '+' : ''}${Number(shPct).toFixed(2)}% · 涨停 ${em.ztCount ?? 0} / 跌停 ${dt} · 炸板率 ${Math.round(zr * 100)}% · 昨板溢价 ${prem > 0 ? '+' : ''}${prem}%`,
+    };
+  }
+
   return {
     day: today,
     reviewDay: prevDate,
@@ -100,6 +158,7 @@ export async function buildReviewVerify() {
     verdict: prevReview?.tomorrowPlan?.verdict?.action || null,
     targets: evaluated,
     okCount: evaluated.filter((e) => e.ok).length,
+    scenarioCheck,
     forward,
     note: evaluated.length
       ? `昨日(${prevDate})复盘选的票 -> 今日(${today}) 9:25 竞价定稿验证（存档优先，无档用开盘缺口口径）：可上 / 划叉不删。低开或高开无量->不上；高开2-5%且量强度达标且竞价额≥2000万->弱转强可上。`

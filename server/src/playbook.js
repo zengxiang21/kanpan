@@ -7,6 +7,7 @@ import { buildFirstBanPlan, deriveAuctionStrongest } from './firstbanplan.js';
 import { gapTier, pickFollowStocks, trapNotes } from './follow.js';
 import { buildDirectionBridge, expandMainDirections, BRIDGE_NOTE } from './directionkey.js';
 import { buildDecision } from './decision.js';
+import { riskOf } from './riskgate.js';
 
 // ================= 选票：打分 + 可见理由 =================
 // 维度：空间高度 / 竞价高开档位 / 封单与成交额 / 龙虎榜 / 今日最强方向 / 主线延续
@@ -22,7 +23,8 @@ function scoreCandidate(r, ctx) {
     else if (gap >= 5) { score += 10; reasons.push(`高开 ${gap.toFixed(1)}% 强势，需防冲高回落`); }
     else if (gap >= 2) { score += 15; reasons.push(`高开 ${gap.toFixed(1)}% 承接健康`); }
     else if (gap >= 0) { score += 5; reasons.push(`平开 ${gap.toFixed(1)}% 有预期差`); }
-    else { score += 6; reasons.push(`低开 ${gap.toFixed(1)}% 分歧低吸窗口`); }
+    else if (gap >= -5) { score += 6; reasons.push(`低开 ${gap.toFixed(1)}% 分歧低吸窗口`); }
+    else { score -= 8; reasons.push(`大幅低开 ${gap.toFixed(1)}%（防核按钮，谨慎）`); }
   }
   if (r.sealFund) { score += Math.min(15, (r.sealFund / 1e8) * 3); reasons.push(`封单 ${(r.sealFund / 1e8).toFixed(2)} 亿`); }
   if (r.amount) { score += Math.min(12, r.amount / 1e8); reasons.push(`成交 ${(r.amount / 1e8).toFixed(2)} 亿`); }
@@ -179,7 +181,7 @@ export function buildPlaybook(state, auction) {
   if (envLevel === 'hot' || envLevel === 'warm') {
     const mainDirs = continued.length ? continued : dirs.slice(0, 3);
     const hotDirs = new Set(mainDirs.map((d) => d.direction));
-    const mainRows = rows.filter((r) => hotDirs.has(r.direction));
+    const mainRows = rows.filter((r) => hotDirs.has(r.direction) && !riskOf(r).pass);
     const goodBest = pickBest(mainRows, { hotDirs, yesterdayMain });
     scenes.push({
       key: 'good',
@@ -230,7 +232,7 @@ export function buildPlaybook(state, auction) {
 
   // 场景 E：竞价抢筹（高开 3-7% + 竞价金额大 → 竞价/开盘直接参与）
   const qiangCands = rows
-    .filter((r) => r.gap != null && r.gap >= 3 && r.gap < 7)
+    .filter((r) => !riskOf(r).pass && r.gap != null && r.gap >= 3 && r.gap < 7)
     .sort((a, b) => (b.amount || 0) - (a.amount || 0))
     .slice(0, 3);
   if (qiangCands.length > 0) {
@@ -258,12 +260,12 @@ export function buildPlaybook(state, auction) {
     });
   }
 
-  // 场景 F：分歧低吸（昨日涨停 → 今日低开/翻绿，错杀或真分化）
+  // 场景 F：分歧低吸（昨日涨停 → 今日温和低开/翻绿 -6%~-1.5%，排除核按钮深水）
   const prevZtMap = new Map((pools.prevZt || []).map((z) => [z.code, z]));
   const sweepRows = state.marketSweep?.rows || [];
   const fenqiCands = sweepRows
-    .filter((r) => prevZtMap.has(r.code) && r.pct != null && r.pct <= -1.5)
-    .sort((a, b) => a.pct - b.pct)
+    .filter((r) => prevZtMap.has(r.code) && !riskOf(r).pass && r.pct != null && r.pct <= -1.5 && r.pct >= -6)
+    .sort((a, b) => (b.amount || 0) - (a.amount || 0))
     .slice(0, 4);
   if (fenqiCands.length > 0 && envLevel !== 'freeze') {
     const fBest = pickBest(fenqiCands.map((r) => ({ code: r.code, name: r.name, gap: r.pct, lianban: prevZtMap.get(r.code)?.lianban || 1, direction: null, amount: r.amount })), { hotDirs: new Set(dirs.slice(0, 3).map((d) => d.direction)), yesterdayMain });
@@ -292,7 +294,7 @@ export function buildPlaybook(state, auction) {
 
   // 场景 G：打板介入（高开 5-9.7% 未板 + 板块联动 → 封板前排队）
   const dabancands = rows
-    .filter((r) => r.gap != null && r.gap >= 5 && r.gap < 9.7 && (r.lianban || 1) <= 3)
+    .filter((r) => !riskOf(r).pass && r.gap != null && r.gap >= 5 && r.gap < 9.7 && (r.lianban || 1) <= 3)
     .sort((a, b) => (b.amount || 0) - (a.amount || 0))
     .slice(0, 3);
   if (dabancands.length > 0 && (envLevel === 'hot' || envLevel === 'warm')) {

@@ -1,6 +1,17 @@
 // ---------- E1 复盘深度：题材生命周期 / 炸板归因 / 明日主线推演 ----------
 import { buildVolRatioMap, volMetricOf, volFields } from './volmetrics.js';
 
+// 辅助：提取个股Concept概念标签（优先 kplTags 开盘啦题材标签，其次 themes 词库匹配），
+// 当某一跨行业大题材（如"机器人"/"AI算力"/"华为链"）今日涨停 >= 3 家且超过其单一东财二级行业家数时，
+// 支持以概念题材聚合主线，避免跨行业主线被拆碎。
+function extractConceptTags(z) {
+  const tags = [];
+  if (Array.isArray(z?.kplTags)) tags.push(...z.kplTags);
+  else if (typeof z?.kplTags === 'string' && z.kplTags) tags.push(...z.kplTags.split(/[、,，/ ]+/).filter(Boolean));
+  if (Array.isArray(z?.themes)) tags.push(...z.themes);
+  return [...new Set(tags.map((t) => String(t).trim()).filter((t) => t.length >= 2 && t !== '其他'))];
+}
+
 // 题材生命周期：按"涨停家数 + 最高板 + 平均连板 + 炸板数 + 龙头是否断板"判定
 // 每个题材独立判定，而不是全市场一个阶段——这才是复盘要看的"哪个方向在哪个阶段"
 export function themeLifecycle(zt, zb, prevZt) {
@@ -15,6 +26,31 @@ export function themeLifecycle(zt, zb, prevZt) {
   // 昨日涨停的题材也要进 map：今天 0 涨停 0 炸板 = 整个方向退潮，
   // 这正是复盘最需要提示的情况，不能因为今天没数据就漏掉
   for (const p of prevZt || []) ensure(p.industry || '其他');
+
+  // 跨行业概念题材聚合：若某概念标签（如 AI算力 / 机器人 / 固态电池）在涨停池中命中 >= 3 只且跨 >= 2 个行业，加入生命周期与主线推演
+  const conceptMap = new Map();
+  for (const z of zt) {
+    for (const tag of extractConceptTags(z)) {
+      if (byInd.has(tag)) continue; // 与行业同名不重复计
+      if (!conceptMap.has(tag)) conceptMap.set(tag, { zt: [], zb: [], inds: new Set() });
+      const cg = conceptMap.get(tag);
+      cg.zt.push(z);
+      if (z.industry) cg.inds.add(z.industry);
+    }
+  }
+  for (const z of zb) {
+    for (const tag of extractConceptTags(z)) {
+      if (conceptMap.has(tag)) conceptMap.get(tag).zb.push(z);
+    }
+  }
+  for (const [tag, cg] of conceptMap) {
+    if (cg.zt.length >= 3 && cg.inds.size >= 2) {
+      const g = ensure(tag);
+      g.zt = cg.zt;
+      g.zb = cg.zb;
+      g.isConcept = true;
+    }
+  }
 
   const todayZtCodes = new Set(zt.map((z) => z.code));
   const out = [];
@@ -195,55 +231,164 @@ import { marketPhase } from './state.js';
 import { cycleStage } from './emotion.js';
 import { buildLeaderPool } from './leaderpool.js';
 import { buildSectorLifecycle } from './sectorlife.js';
+import { riskOf } from './riskgate.js';
+import { yidongOf } from './yidong.js';
+import { buildRiskCalendar } from './riskcalendar.js';
+import { computeCyq, computeStockGene, buildBullBearCase } from './stockgene.js';
+import { buildCrossBoardLeaders } from './crossboard.js';
+import {
+  computeMarketMicro,
+  classifyEmotionPro,
+  readFutuIntel,
+  readMarginIntel,
+  readLhbIntel,
+  readHoldingsAndAccountGate,
+  readRightTrackPicks,
+  readCatalystIntel,
+  buildDebateAndScenarios,
+} from './review_intel.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DIR = path.join(__dirname, '..', 'data', 'review');
 
-// 复盘报告（盘中/收盘都可用，收盘后即为当日复盘）
-// ---------- 明日应对方案（综合 情绪周期 + 龙头分层 + 题材生命周期 + 炸板归因 + 主线推演）----------
-// 原实现是一维文字列表，各模块各说一句，没综合判断，也没有失败预案。
-// 现在输出结构化方案：环境定性 → 方向 → 标的 → 失败预案 → 风控红线。
-function buildTomorrowPlan({ t, stage, stageDesc, lifecycle, zhaAttr, forecast, leaders, themes, volCtx }) {
+// ---------- 明日应对方案 v3（三轨共振总定调 + 启动/透支高潮分型 + 5关排雷 + 多空对抗辩论 + 三情景If-Then剧本 + 双轨标的池） ----------
+function buildTomorrowPlan({
+  t, state, stage, stageDesc, emoPro, micro, futuIntel, marginIntel, lhbIntel,
+  lifecycle, zhaAttr, forecast, leaders, themes, reflow, volCtx, roiStyle,
+}) {
   const env = t.env;
   const st = leaders?.stats || {};
   const chiefBroken = !!st.chiefBroken;
   const heightChange = st.heightChange ?? 0;
   const gapThemes = st.gapThemes || [];
+  const sweepByCode = volCtx?.sweepMap || new Map();
+  const riskCalMap = buildRiskCalendar._cache?.data?.riskMap || {};
+  const lhbByCode = lhbIntel?.byCode || new Map();
 
-  // ========== 一、环境定性：今天到底能不能出手 ==========
-  // 理由只保留最有信息量的 3 条（其余数据在方向/标的分区已有，不重复堆砌）
+  // 持仓处置单 + 账户回撤风控闸门（先守后攻）
+  const { positions: holdings, accountGate } = readHoldingsAndAccountGate(state, emoPro, futuIntel, riskCalMap, lhbByCode);
+  const catalyst = readCatalystIntel();
+
+  // ========== 一、三轨共振总定调（彻底消灭上下半屏打架 + 区分启动放量高潮 vs 高位透支高潮） ==========
   const reasons = [];
-  if (chiefBroken || stage === '退潮' || stage === '冰点') {
-    reasons.push(heightChange < 0
-      ? `高度下降 ${Math.abs(heightChange)} 板 + 龙头断板 = 退潮确认，等新周期启动信号`
-      : '高度真空 + 龙头断板 = 退潮确认，等新周期启动信号');
+  const ztCnt = t.ztCount || 0;
+  const premAvg = t.premium?.avg ?? null;
+  const lowCycleBoom = ztCnt >= 40 && (premAvg == null || premAvg >= 1.5) && (env?.total ?? 0) >= 48 && forecast.mainlines.length > 0;
+  const isHighLowSwitch = chiefBroken && stage !== '退潮' && stage !== '冰点' && emoPro.proKey !== 'fade' && lowCycleBoom;
+  const futuBearHard = futuIntel && futuIntel.score <= -2;
+  const futuBullStrong = futuIntel && futuIntel.score >= 2;
+
+  let level, action, posHint, subTag, judgeLine;
+  if (emoPro.proKey === 'fade' || (env && env.total < 30) || (chiefBroken && !isHighLowSwitch)) {
+    level = 'freeze';
+    action = '空仓观望';
+    posHint = '总仓 0~1 成 · 严守防守，只看不做';
+    subTag = '退潮熔断';
+    judgeLine = '亏钱效应扩散或高度断板，管住手等情绪冰点出清与国家队/抄底信号。';
+  } else if (emoPro.proKey === 'true_ice') {
+    level = 'cool';
+    action = '冰点备修复';
+    posHint = '总仓 ≤2 成 · 明早看核按钮收敛后试错破冰首板/低吸';
+    subTag = '冰点物极必反';
+    judgeLine = '情绪已至真冰点，恐慌接近出清；绝不杀跌，明早 9:25 核验昨板溢价转正即按剧本 B 轻仓破冰。';
+  } else if (emoPro.proKey === 'breakout_climax') {
+    // 关键纠偏：启动放量高潮 ≠ 透支高潮！但若机构期指高置信偏空，则提示“不追早盘高开、等盘中分歧低吸”
+    level = futuBearHard ? 'warm' : 'hot';
+    action = futuBearHard ? '放量启动·分歧低吸' : '放量主升·去弱留强';
+    posHint = futuBearHard
+      ? '总仓 ≤5 成 · 单票 ≤2 成（忌早盘追高，等盘中分歧回踩低吸核心）'
+      : '总仓 ≤6 成 · 单票 ≤2.5 成（分歧承接主线前排与容量中军）';
+    subTag = futuBearHard ? '启动高潮 × 期指防回踩' : '启动放量高潮';
+    judgeLine = futuBearHard
+      ? `今日属调整出清后的放量启动高潮（历史次日延续率 60%~75%），但机构期指偏空(${futuIntel.score}分)提示早盘套保兑现压力大 → 严禁早盘无脑追高，把盘中分歧回踩当作核心低吸买点。`
+      : '指数与情绪同步放量启动，主升延续概率高；坚持去弱留强、不追一字，聚焦主线前排换手与容量中军。';
+  } else if (emoPro.proKey === 'exhaustion_climax') {
+    level = 'cool';
+    action = '高潮防分化';
+    posHint = '总仓 ≤3 成 · 持仓逢高兑现为主，严禁追高接力高位板';
+    subTag = emoPro.streak >= 2 ? '连续高潮极危' : '高位透支高潮';
+    judgeLine = '短线情绪已处高位透支区，历史次日炸板率与跟风大面骤增 → 先兑现手里利润，新仓只做低位高低切或右轨 ETF 低吸。';
+  } else if (isHighLowSwitch) {
+    level = 'cool';
+    action = '避高就低';
+    posHint = '总仓 ≤3 成 · 只做低位发酵主线 1~2 板或首阴反包，严禁接力高位板';
+    subTag = '老龙死·新龙生';
+    judgeLine = '高标断板但低位赚钱效应尚强，进入新老周期高低切换，严格回避老高标补跌。';
+  } else if (emoPro.proKey === 'fading_div') {
+    level = 'cool';
+    action = '缩仓防守';
+    posHint = '总仓 ≤2 成 · 仅做强势股缩量回踩或 ETF 低吸，不打板';
+    subTag = '退潮型弱分歧';
+    judgeLine = '炸板增多且溢价转弱，接力胜率显著下滑，缩仓防守优先右轨 ETF/低吸。';
+  } else if (emoPro.proKey === 'ferment' && (env?.total ?? 0) >= 70 && !futuBearHard) {
+    level = 'hot';
+    action = '顺势主攻';
+    posHint = '总仓 ≤7 成 · 单票 ≤3 成，主攻主线龙头与低位补涨';
+    subTag = '主升发酵期';
+    judgeLine = '情绪处于健康的发酵主升中段、机构未现明显抛压，积极拥抱主线核心。';
+  } else if ((env?.total ?? 0) >= 50) {
+    level = 'warm';
+    action = futuBearHard ? '控仓低吸' : '轻仓试错';
+    posHint = futuBearHard ? '总仓 ≤3 成 · 期指偏空压制，只做分歧低吸不追高' : '总仓 ≤4~5 成 · 单票 ≤2 成，聚焦主线低位核心与首阴反包';
+    subTag = emoPro.proStage;
+    judgeLine = futuBearHard
+      ? `盘面尚可但机构期指偏空(${futuIntel.score}分)，控制总仓 ≤3 成，买点后移至盘中分歧低吸。`
+      : '震荡/良性分歧格局，去弱留强、以低位核心与回踩承接为主。';
+  } else {
+    level = 'cool';
+    action = '只看低吸';
+    posHint = '总仓 ≤2 成 · 仅做强势股缩量回踩低吸，不打板';
+    subTag = emoPro.proStage;
+    judgeLine = '环境偏弱，管住追高冲动，只做有安全垫的低吸或观望。';
   }
-  if (env) reasons.push(`开仓评分 ${env.total}（${env.label}）`);
-  reasons.push(`情绪周期【${stage}】：${stageDesc}`);
-  if (heightChange !== 0) {
-    reasons.push(heightChange < 0
-      ? `空间高度下降 ${Math.abs(heightChange)} 板（${leaders.prevMaxLianban}板 → ${leaders.globalMaxLianban}板）`
-      : `空间高度扩张 ${heightChange} 板（→ ${leaders.globalMaxLianban}板）`);
+
+  // Minervini 账户回撤风控强制降一档
+  if (accountGate?.active && level !== 'freeze') {
+    if (level === 'hot') { level = 'warm'; posHint = '总仓 ≤3 成（已触发账户回撤减半红线）'; }
+    else if (level === 'warm') { level = 'cool'; posHint = '总仓 ≤2 成（已触发账户回撤减半红线）'; }
+    else { posHint = '总仓 ≤1 成（连亏风控：先稳住节奏）'; }
+    reasons.push(accountGate.reason);
   }
-  if (chiefBroken) reasons.push(`总龙头断板（原 ${leaders.prevMaxLianban} 板）`);
+  if (futuBullStrong && level === 'cool' && emoPro.proKey === 'true_ice') {
+    reasons.push(`机构期指共振偏多(${futuIntel.tag}) + 冰点位置，增强次日修复胜率`);
+  }
+
+  reasons.unshift(`情绪分型【${emoPro.proStage}】· ${emoPro.quad.label}`);
+  if (futuIntel) reasons.push(`机构期指：${futuIntel.tag}`);
+  if (micro?.volPrice?.label) reasons.push(`量价：${micro.volPrice.label}${micro.medianPct != null ? `（全A中位数 ${micro.medianPct > 0 ? '+' : ''}${micro.medianPct}%）` : ''}`);
   if (t.premium) reasons.push(`昨日涨停溢价 ${t.premium.avg > 0 ? '+' : ''}${t.premium.avg}%（翻红率 ${t.premium.redRate}%）`);
 
-  let level, action;
-  if (chiefBroken || stage === '退潮' || stage === '冰点' || (env && env.total < 30)) {
-    level = 'freeze'; action = '空仓观望';
-  } else if (env && env.total >= 75 && (stage === '发酵' || stage === '高潮')) {
-    level = 'hot'; action = '重仓出击';
-  } else if (env && env.total >= 50) {
-    level = 'warm'; action = '轻仓试错';
-  } else {
-    level = 'cool'; action = '只看低吸';
-  }
   const topReasons = reasons.slice(0, 3);
 
+  // 4 轨共振灯
+  const lamps = [
+    {
+      k: '短线情绪',
+      v: `${emoPro.proStage}`,
+      sub: `${ztCnt}涨停 · 炸板${t.zhaRate != null ? Math.round(t.zhaRate * 100) + '%' : '—'}`,
+      tone: emoPro.proTone,
+    },
+    {
+      k: '机构期指(2年实测)',
+      v: futuIntel ? `${futuIntel.score > 0 ? '+' : ''}${futuIntel.score}分 · ${futuIntel.level === 'bull' ? '偏多' : futuIntel.level === 'bear' ? '偏空防回踩' : '中性'}` : '待盘后更新',
+      sub: futuIntel?.natflowAnchor ? `国家队:${futuIntel.natflowAnchor.label}` : (futuIntel?.styleLabel || '15:30后更新'),
+      tone: futuIntel?.level === 'bull' ? 'up' : futuIntel?.level === 'bear' ? 'down' : 'muted',
+    },
+    {
+      k: '指数×情绪象限',
+      v: emoPro.quad.label,
+      sub: micro?.volPrice?.label || '—',
+      tone: emoPro.quad.tone,
+    },
+    {
+      k: '近期最灵打法(ROI)',
+      v: roiStyle?.bestLabel ? `${roiStyle.bestLabel} (${roiStyle.bestWinRate}%)` : '主线低位核心',
+      sub: roiStyle?.preferStyle === 'etf_dip' ? '优先右轨ETF/低吸' : '双轨均衡配置',
+      tone: roiStyle?.preferStyle === 'etf_dip' ? 'info' : 'up',
+    },
+  ];
+
   // ========== 二、方向：做哪个题材、回避哪个 ==========
-  const go = forecast.mainlines.slice(0, 3).map((m) => ({
-    direction: m.direction, score: m.score, reasons: m.reasons,
-  }));
   const avoidMap = new Map();
   for (const lc of lifecycle) {
     if (lc.phase === '退潮') avoidMap.set(lc.industry, { industry: lc.industry, why: `题材退潮（${lc.note}）` });
@@ -253,151 +398,258 @@ function buildTomorrowPlan({ t, stage, stageDesc, lifecycle, zhaAttr, forecast, 
     if (!avoidMap.has(s.industry)) avoidMap.set(s.industry, { industry: s.industry, why: '板块性炸板退潮' });
   }
   const avoid = [...avoidMap.values()].slice(0, 5);
+  const avoidDirSet = new Set(avoid.map((a) => a.industry));
+
+  const go = level === 'freeze'
+    ? []
+    : forecast.mainlines
+        .filter((m) => !avoidDirSet.has(m.direction))
+        .slice(0, 3)
+        .map((m) => ({ direction: m.direction, score: m.score, reasons: m.reasons }));
   const watch = forecast.watchOnly.slice(0, 5).map((m) => ({ direction: m.direction, score: m.score }));
-  // 反包候选：持续活跃后今日缩量回踩，博弈明日反包
   const rebound = (forecast.reboundCandidates || []).slice(0, 4).map((m) => ({
     direction: m.direction, risingDays: m.risingDays, todayPct: m.todayPct,
     volShrink: m.volShrink, score: m.score, reasons: m.reasons,
   }));
 
-  // ========== 三、标的：具体做哪几只票（来自龙头分层）==========
-  const targets = [];
+  // ========== 三、5 关排雷 + 方向一致 + 红蓝对抗 → 双轨标的池 ==========
+  const rawTargets = [];
+  const avoidTargets = [];
+  const seenCodes = new Set();
   const vf = (code) => volFields(volMetricOf(code, volCtx || {}), null);
+
+  const enrichAndPush = (item, forceAvoid = false) => {
+    if (!item?.code || seenCodes.has(item.code)) return;
+    const code = String(item.code);
+    const sw = sweepByCode.get(code);
+    // 关1：全站硬排雷（ST/退市/业绩暴雷/新闻严重风险直接剔除，绝不入买池）
+    const rg = riskOf({ code, name: item.name, isST: sw?.isST });
+    if (rg.pass) return;
+    seenCodes.add(code);
+
+    // 关2：监管严重异动红线（已触发或临近红线的高标 → 自动降级为情绪风向标，不接力）
+    const yd = yidongOf(code, sw?.pct ?? null, sw?.price ?? null);
+    const yidongDanger = !!(yd && (yd.triggered || yd.near));
+
+    // 关3：方向一致铁律（所属行业在「回避雷区」里 → 绝不进买池，自动移入风向标警示！）
+    const dirConflict = !!(item.industry && avoidDirSet.has(item.industry));
+
+    // 关4：雷/利好日历 + 龙虎榜席位结构 + CYQ 筹码 + 股性红蓝对抗
+    const rc = riskCalMap[code] || null;
+    const lhb = lhbByCode.get(code) || null;
+    const cyq = computeCyq(code, sw?.price ?? null, sw?.floatCap ?? null);
+    const gene = computeStockGene(code);
+    const bb = buildBullBearCase(
+      { code, name: item.name, lianban: item.lianban || 1, direction: item.industry, reasons: [item.why].filter(Boolean) },
+      cyq,
+      gene,
+      { vetoRisks: [...(rc?.bad ? [`风险日历：${rc.label}`] : []), ...(lhb?.risk ? [lhb.risk] : [])] }
+    );
+    if (lhb?.bull) bb.bullCase = [lhb.bull, ...(bb.bullCase || [])].slice(0, 2);
+
+    const ztHit = (state?.pools?.zt || []).find((z) => String(z.code) === code);
+    const enriched = {
+      ...item,
+      sealFundYi: ztHit?.sealFund ? +(ztHit.sealFund / 1e8).toFixed(2) : null,
+      firstSeal: ztHit?.firstSeal || null,
+      yidongLabel: yidongDanger ? (yd.label || '临近严重异动') : null,
+      riskLabel: rc?.bad ? rc.label : null,
+      lhbTag: lhb?.tag || null,
+      lhbTone: lhb?.tone || null,
+      cyq: cyq ? { winnerPct: cyq.winnerPct, overheadTrapPct: cyq.overheadTrapPct, chipLabel: cyq.chipLabel } : null,
+      gene: gene ? { sealSuccessRate: gene.sealSuccessRate, avgNextOpenPremium: gene.avgNextOpenPremium } : null,
+      bullCase: bb.bullCase,
+      bearCase: bb.bearCase,
+    };
+
+    const highBoardRisk = (emoPro.proKey === 'exhaustion_climax' || isHighLowSwitch) && (item.lianban || 0) >= 3;
+    const shouldAvoid = forceAvoid || level === 'freeze' || item.nextDay?.level === 'avoid' || yidongDanger || dirConflict || highBoardRisk || (lhb?.lasaBuy >= 2 && lhb?.instBuy === 0);
+
+    if (shouldAvoid) {
+      const avoidWhy = dirConflict
+        ? `所属【${item.industry}】已在回避雷区，仅作情绪风向标，不接力`
+        : yidongDanger
+          ? `触及/临近监管严重异动红线（${yd.label || '重点监控'}），防停牌与核按钮`
+          : (lhb?.lasaBuy >= 2 && lhb?.instBuy === 0)
+            ? `龙虎榜拉萨天团接盘(${lhb.lasaBuy}席)，防次日负溢价`
+            : (item.brief || '高位风向标，不盲目接力');
+      avoidTargets.push({ ...enriched, brief: avoidWhy });
+    } else {
+      rawTargets.push(enriched);
+    }
+  };
+
+  // 先处理高标总龙/卡位龙（经过 5 关，若踩雷/异动/行业回避自动归入风向标警示）
   const kawci = leaders?.chief?.find((c) => c.isKawci);
   if (kawci) {
-    targets.push({
-      code: kawci.code, name: kawci.name, role: '卡位龙',
+    enrichAndPush({
+      code: kawci.code, name: kawci.name, role: '卡位总龙',
       lianban: kawci.lianban, quality: kawci.quality, industry: kawci.industry,
       sealRatio: kawci.sealRatio, nextDay: kawci.nextDay,
-      brief: kawci.nextDay?.text || '竞价高开带量可参与，冲高不封兑现',
+      brief: kawci.nextDay?.text || '高开带量看分歧承接，冲高不封兑现',
       ...vf(kawci.code),
-      why: `全场最高 ${kawci.lianban} 板中质量分最高（${kawci.quality}），同高度竞争胜出者`,
-    });
+      why: `全场最高 ${kawci.lianban} 板中质量分最高（${kawci.quality}）`,
+    }, isHighLowSwitch || emoPro.proKey === 'exhaustion_climax');
   }
   for (const c of leaders?.chief || []) {
     if (c.isKawci) continue;
-    targets.push({
-      code: c.code, name: c.name, role: '总龙头（并列）',
+    enrichAndPush({
+      code: c.code, name: c.name, role: '高位总龙',
       lianban: c.lianban, quality: c.quality, industry: c.industry,
       sealRatio: c.sealRatio, nextDay: c.nextDay,
-      brief: c.nextDay?.text || '备选：卡位龙强势才考虑',
+      brief: c.nextDay?.text || '高位参考风向标，严禁盲目接力',
       ...vf(c.code),
-      why: `${c.lianban} 板但质量分 ${c.quality}${c.sealRatio != null ? `（封流比 ${c.sealRatio}%）` : ''}，弱于卡位龙，只作备选`,
-    });
+      why: `${c.lianban} 板质量分 ${c.quality}${c.sealRatio != null ? `（封流比 ${c.sealRatio}%）` : ''}`,
+    }, true); // 非卡位总龙一律先放风向标警示，防高位接盘
   }
-  for (const s of leaders?.second || []) {
-    targets.push({
-      code: s.code, name: s.name, role: '龙二（接力候选）',
-      lianban: s.lianban, quality: s.quality, industry: s.industry,
-      sealRatio: s.sealRatio, nextDay: s.nextDay,
-      brief: s.nextDay?.text || '总龙头断板时的接力候选',
-      ...vf(s.code),
-      why: '主线内第二高度，总龙头断板时的接力候选',
-    });
-  }
-  // 主线低位首板套利：发酵/高潮期确定性较高的套利板
+
+  // 主线低位核心（发酵/高潮主线的 2 板核心 + 1 板套利）
   const mainSet = new Set(go.map((g) => g.direction));
   for (const lc of lifecycle) {
     if (!mainSet.has(lc.industry)) continue;
-    if (lc.phase !== '发酵' && lc.phase !== '高潮') continue;
-    const pool = (themes.find((th) => th.industry === lc.industry)?.stocks || [])
+    if (lc.phase !== '发酵' && lc.phase !== '高潮' && lc.phase !== '启动') continue;
+    const thStocks = themes.find((th) => th.industry === lc.industry)?.stocks || [];
+    const twoBoard = thStocks
+      .filter((s) => (s.lianban || 1) === 2)
+      .sort((a, b) => (b.sealFund || 0) - (a.sealFund || 0))[0];
+    if (twoBoard) {
+      enrichAndPush({
+        code: twoBoard.code, name: twoBoard.name, role: '主线核心(2板)',
+        lianban: 2, quality: null, industry: lc.industry, sealRatio: null,
+        nextDay: { level: 'chase', text: '主线2板换手核心：明早忌大幅高开追高，等 2%~5% 带量弱转强或回踩均价承接' },
+        brief: '主线2板核心：竞价高开 2%~5% 带量看承接，跌破分时均价放弃',
+        ...vf(twoBoard.code),
+        why: `${lc.industry}（${lc.ztCount}家涨停·${lc.phase}）低位 2 板领涨核心`,
+      }, false);
+    }
+    const oneBoard = thStocks
       .filter((s) => (s.lianban || 1) === 1)
-      .sort((a, b) => (b.sealFund || 0) - (a.sealFund || 0));
-    if (pool[0]) {
-      targets.push({
-        code: pool[0].code, name: pool[0].name, role: '主线低位首板（套利）',
-        lianban: 1, quality: null, industry: lc.industry,
-        sealRatio: null,
-        nextDay: { level: 'chase', text: '低位首板套利：竞价高开带量可上，冲高不封兑现一半' },
-        brief: '竞价高开带量可上，冲高不封兑现一半',
-        ...vf(pool[0].code),
-        why: `${lc.industry} 处于${lc.phase}，低位首板吃板块溢价，确定性较高的套利板`,
-      });
+      .sort((a, b) => (b.sealFund || 0) - (a.sealFund || 0))[0];
+    if (oneBoard && rawTargets.length < 3) {
+      enrichAndPush({
+        code: oneBoard.code, name: oneBoard.name, role: '主线首板(套利)',
+        lianban: 1, quality: null, industry: lc.industry, sealRatio: null,
+        nextDay: { level: 'chase', text: '低位首板套利：竞价高开带量回踩均价低吸，冲高不封兑现一半' },
+        brief: '低位首板套利：分歧回踩分时均价承接上车，不追一字',
+        ...vf(oneBoard.code),
+        why: `${lc.industry} 处于${lc.phase}，低位首板吃板块溢价`,
+      }, false);
     }
   }
 
-  // ========== 四、失败预案（关键：想好做错了怎么办）==========
-  const contingency = [
-    {
-      trigger: '竞价高开但量比 < 3',
-      action: '不参与，观察至 9:40',
-      detail: '高开无量 = 虚假强势。等 9:40 看能否站上分时均价线，站不上不动手。',
-    },
-  ];
-  if (chiefBroken) {
-    contingency.push({
-      trigger: `总龙头（原 ${leaders.prevMaxLianban} 板）已断板`,
-      action: '不接力，等新周期',
-      detail: '高度真空期不参与高位板。等首板数量回升 + 新题材出现再出手。',
-    });
+  // 提格战法：首阴反包 / 龙头回流（reflow）+ 同主线 20cm 弹性（crossboard）
+  if (Array.isArray(reflow) && reflow.length && rawTargets.length < 3 && level !== 'freeze') {
+    const rf = reflow.find((x) => !seenCodes.has(String(x.code)) && !riskOf(x).pass);
+    if (rf) {
+      enrichAndPush({
+        code: String(rf.code), name: rf.name, role: '首阴反包/回流',
+        lianban: 0, quality: rf.score ?? null, industry: rf.industry || '龙头回流',
+        sealRatio: null,
+        nextDay: { level: 'chase', text: '首阴/分歧回流战法：明早高开翻红带量弱转强或缩量回踩 MA5 企稳低吸' },
+        brief: '首阴反包候选：弱转强站稳分时均价介入，跌破 MA5 放弃',
+        ...vf(rf.code),
+        why: (rf.reasons || []).slice(0, 2).join(' · ') || '前期强势股缩量首阴分歧，博弈次日反包',
+      }, false);
+    }
   }
-  if (go.length) {
-    contingency.push({
-      trigger: `主线（${go.map((g) => g.direction).slice(0, 2).join('/')}）集体低开 >2%`,
-      action: '放弃该方向，不抄底',
-      detail: '主线低开说明资金撤离，低吸容易接飞刀。转向未启动的首板方向或空仓。',
-    });
-  }
-  contingency.push({
-    trigger: '打板后当日炸板',
-    action: '无条件走，不留过夜',
-    detail: '炸板说明封单被砸穿，当日必须出。弱势票过夜是超短大忌。',
-  });
-  contingency.push({
-    trigger: '低吸后跌破入场价 -3% 或跌破 MA5',
-    action: '硬止损，不摊平',
-    detail: '低吸做错要认。跌破止损线立即走，不等反弹。',
-  });
-  if (gapThemes.length) {
-    contingency.push({
-      trigger: `参与题材出现断层（${gapThemes.slice(0, 2).join('/')} 缺中间板）`,
-      action: '降级为观察，不加仓',
-      detail: '断层说明梯队不完整，持续性差。只持有不加仓，破位即走。',
-    });
-  }
-  contingency.push({
-    trigger: '连亏 2 笔',
-    action: '当日停手',
-    detail: '连亏说明判断失灵或环境变化，当日不再开新仓。复盘后再战。',
-  });
-  contingency.push({
-    trigger: '盘中炸板率快速升破 35% 或跌停家数反超涨停',
-    action: '全面降仓，只卖不买',
-    detail: '这是退潮的盘中实时信号，出现即减仓，不等收盘确认。',
+  try {
+    if (go.length && rawTargets.length < 3 && level !== 'freeze' && state?.marketSweep) {
+      const cb = buildCrossBoardLeaders(state.marketSweep, go.map((g) => ({ direction: g.direction, strength: g.score, count: 3 })), 2);
+      const best20 = cb?.[0]?.leaders?.[0];
+      if (best20 && !seenCodes.has(String(best20.code))) {
+        enrichAndPush({
+          code: String(best20.code), name: best20.name, role: `主线${best20.board}弹性`,
+          lianban: 0, quality: best20.leaderScore ?? null, industry: cb[0].direction,
+          sealRatio: null,
+          nextDay: { level: 'chase', text: `${best20.board}高弹性套利：不追早盘脉冲，等回踩分时均价缩量低吸` },
+          brief: `${best20.board}高弹性龙头（今日 ${best20.pct > 0 ? '+' : ''}${best20.pct}% · ${best20.amountYi ?? '—'}亿）：回踩均价低吸`,
+          ...vf(best20.code),
+          why: `同主线【${cb[0].direction}】高弹性 ${best20.board} 领涨标的`,
+        }, false);
+      }
+    }
+  } catch { /* 跨板块可选增强，不阻塞 */ }
+
+  // 数值化总仓天花板（0~8 成，供前端可视化仓位刻度尺使用）
+  const posNumMatch = String(posHint || '').match(/(\d+(?:\.\d+)?)\s*成/);
+  const posMax = level === 'freeze' ? 0 : (posNumMatch ? Math.min(10, Math.round(Number(posNumMatch[1]))) : (level === 'hot' ? 7 : level === 'warm' ? 5 : 3));
+
+  // ========== 四、TradingAgents 多空对抗辩论 + 明日 A/B/C 三情景剧本 + 4 节点分时节奏 ==========
+  const targets = rawTargets.slice(0, 3);
+  const rightTrack = readRightTrackPicks(state, avoidDirSet, go, emoPro);
+
+  const verdictObj = { level, action, posHint, posMax, subTag, judgeLine, reasons: topReasons, lamps };
+  const { debate, scenarios, timeline } = buildDebateAndScenarios({
+    verdict: verdictObj, emoPro, micro, futuIntel, marginIntel, accountGate, roiStyle, goDirs: go, leaders, catalyst,
   });
 
-  // ========== 五、风控红线 ==========
+  // ========== 五、失败预案与风控红线（保留兼容 + 升级） ==========
+  const contingency = [
+    { trigger: '竞价高开但量比 < 3', action: '不参与，观察至 9:40', detail: '高开无量 = 虚假强势，站不上分时均价线绝不动手。' },
+    { trigger: '打板后当日炸板', action: '无条件走，不留过夜', detail: '封单被砸穿必须当天处理，不留弱势票过夜。' },
+    { trigger: '低吸后跌破入场价 -3% 或破 MA5', action: '硬止损，不摊平', detail: '做错立认，保护本金。' },
+    { trigger: '盘中炸板率升破 35% 或跌停反超涨停', action: '全面降仓，只卖不买', detail: '盘中退潮实时信号，不等收盘确认。' },
+    { trigger: '连亏 2 笔', action: '当日停手 + 次日仓位减半', detail: '防止情绪上头扩大回撤。' },
+  ];
+  if (chiefBroken) {
+    contingency.unshift({ trigger: `总龙头（原 ${leaders.prevMaxLianban} 板）已断板`, action: '不接力高位，看低位新龙', detail: '高度真空期严防补跌。' });
+  }
+  if (go.length) {
+    contingency.splice(1, 0, { trigger: `主线（${go.map((g) => g.direction).slice(0, 2).join('/')}）集体低开 >2%`, action: '放弃该方向，不接飞刀', detail: '主线低开说明资金撤离，直接切防守或右轨 ETF。' });
+  }
+  if (gapThemes.length) {
+    contingency.push({ trigger: `题材断层（${gapThemes.slice(0, 2).join('/')} 缺中间板）`, action: '降级观察，不加仓', detail: '梯队不完整持续性差。' });
+  }
+
   const risk = [
-    '单票仓位不超 3 成；主线龙头可到 5 成，但必须日内有兑现点',
-    `今日环境【${action}】：${level === 'freeze' ? '不出手，看盘学习即可' : level === 'hot' ? '可上主线龙头，注意分歧日兑现' : level === 'warm' ? '控制仓位打首板或低吸，不追高位板' : '仅做强势股缩量回踩低吸，不打板'}`,
-    '打板票炸板无条件走；连亏 2 笔当日停手',
-    '不参与一字板（买不进）与 ST；不做北交所',
+    `当前总仓天花板【${posHint}】`,
+    '单票仓位不超总仓一半；绝不追一字板与临近严重异动高标',
+    '先处置持仓、再看新开仓；打板炸板与破 -3% 无条件执行纪律',
+    '不碰 ST / 业绩暴雷 / 退市整理期标的',
   ];
 
   return {
-    verdict: { level, action, reasons: topReasons },
+    verdict: verdictObj,
     directions: { go, avoid, watch, rebound },
-    targets: targets.slice(0, 6),
+    targets,
+    avoidTargets: avoidTargets.slice(0, 4),
+    rightTrack,
+    holdings,
+    accountGate,
+    catalyst,
+    debate,
+    scenarios,
+    timeline,
     contingency,
     risk,
-    // 保留旧版文字列表，兼容老前端
     text: [
-      ...reasons.map((r) => `· ${r}`),
-      `→ 明日定性：${action}`,
+      ...topReasons.map((r) => `· ${r}`),
+      `→ 明日定性：${action}（${posHint}）`,
       ...(go.length ? [`· 主线方向：${go.map((g) => g.direction).join('、')}`] : []),
       ...(avoid.length ? [`· 回避方向：${avoid.map((a) => a.industry).join('、')}`] : []),
-      ...(rebound.length ? [`· 反包候选：${rebound.map((r) => r.direction).join('、')}（持续活跃后今日缩量回踩，博弈明日反包）`] : []),
       ...risk,
     ],
   };
 }
 
-export function buildReview(state, phase) {
+let reviewMemCache = { key: null, at: 0, data: null };
+
+export function buildReview(state, phase, opts = {}) {
   const t = state.tick || {};
+  const cacheKey = `${state.tradingDay || ''}|${phase || ''}|${t.updatedAt || ''}|${state.pools?.zt?.length || 0}|${opts.roiStyle?.bestLabel || ''}`;
+  if (!opts.noCache && reviewMemCache.key === cacheKey && Date.now() - reviewMemCache.at < 30_000 && reviewMemCache.data) {
+    return reviewMemCache.data;
+  }
   const pools = state.pools;
   const sweep = state.marketSweep;
 
-  // 题材热度：按涨停池行业分组
+  // 读取近 2 份历史复盘（严格 < tradingDay）用于成交额环比兜底与连续高潮/出清判定
+  const curDay = String(state.tradingDay || '');
+  const prevDates = reviewDates().filter((d) => !curDay || d < curDay).slice(0, 2);
+  const recentReviews = prevDates.map((d) => reviewByDate(d)).filter(Boolean);
+  const prevReview = recentReviews[0] || null;
+
+  // 题材热度：按涨停池行业 + 跨行业主流概念标签（>=3只涨停且跨>=2个行业）双轨分组
   const themeMap = new Map();
   for (const z of pools.zt || []) {
     const key = z.industry || '其他';
@@ -405,7 +657,25 @@ export function buildReview(state, phase) {
     const g = themeMap.get(key);
     g.count++;
     g.sealFund += z.sealFund || 0;
-    g.stocks.push({ name: z.name, code: z.code, lianban: z.lianban || 1 });
+    g.stocks.push({ name: z.name, code: z.code, lianban: z.lianban || 1, sealFund: z.sealFund || 0 });
+  }
+  const conceptHot = new Map();
+  for (const z of pools.zt || []) {
+    for (const tag of extractConceptTags(z)) {
+      if (themeMap.has(tag)) continue;
+      if (!conceptHot.has(tag)) conceptHot.set(tag, { industry: tag, isConcept: true, count: 0, stocks: [], sealFund: 0, inds: new Set() });
+      const cg = conceptHot.get(tag);
+      cg.count++;
+      cg.sealFund += z.sealFund || 0;
+      if (z.industry) cg.inds.add(z.industry);
+      cg.stocks.push({ name: z.name, code: z.code, lianban: z.lianban || 1, sealFund: z.sealFund || 0 });
+    }
+  }
+  for (const [tag, cg] of conceptHot) {
+    if (cg.count >= 3 && cg.inds.size >= 2) {
+      delete cg.inds;
+      themeMap.set(tag, cg);
+    }
   }
   const themes = [...themeMap.values()]
     .map((g) => ({
@@ -428,8 +698,8 @@ export function buildReview(state, phase) {
   ladder.sort((a, b) => b.height - a.height);
 
   // 明日关注：扫描器结果
-  const base = sweep ? scanAll(sweep) : null;
-  const reflow = sweep ? reflowScan(sweep, pools) : [];
+  const base = sweep ? scanAll(sweep, { phase }) : null;
+  const reflow = sweep ? reflowScan(sweep, pools, phase) : [];
   const watchTomorrow = {
     fangliang: (base?.fangliang || []).slice(0, 6),
     huita: (base?.huita || []).slice(0, 6),
@@ -443,11 +713,16 @@ export function buildReview(state, phase) {
     premium: t.premium,
   });
 
+  // ---------- 全景情报聚合（全部纯本地同步秒算，零外网阻塞） ----------
+  const micro = computeMarketMicro(state, prevReview);
+  const emoPro = classifyEmotionPro({ t, stage, stageDesc, micro, tradingDay: curDay, recentReviews });
+  const futuIntel = readFutuIntel(state);
+  const marginIntel = readMarginIntel();
+  const lhbIntel = readLhbIntel();
+
   // ---------- E1 深度复盘 ----------
   const lifecycle = themeLifecycle(pools.zt || [], pools.zb || [], pools.prevZt || []);
   const zhaAttr = zhaAttribution(pools.zb || [], pools.zt || []);
-  // 舆论词频 / 板块涨幅由 state 缓存提供（scheduler 周期性刷新），无数据时自动跳过
-  // 板块生命周期（全市场历史，含回踩板块）用于明日主线推演的反包候选
   const sectorLife = buildSectorLifecycle();
   const forecast = mainlineForecast(
     themes, lifecycle,
@@ -457,23 +732,29 @@ export function buildReview(state, phase) {
     sectorLife,
   );
 
-  // ---------- 明日应对方案：综合龙头分层 + 题材生命周期 + 炸板归因 + 主线推演 ----------
-  // persist=false：只读快照，不覆盖龙头分层自己的快照文件
+  // ---------- 明日应对方案 v3 ----------
   const leaders = buildLeaderPool(pools, state.tradingDay, false);
   const tomorrowPlan = buildTomorrowPlan({
-    t, stage, stageDesc, lifecycle, zhaAttr, forecast, leaders, themes,
+    t, state, stage, stageDesc, emoPro, micro, futuIntel, marginIntel, lhbIntel,
+    lifecycle, zhaAttr, forecast, leaders, themes, reflow,
     volCtx: { volMap: buildVolRatioMap(state), sweepMap: new Map((state?.marketSweep?.rows || []).map((r) => [r.code, r])) },
+    roiStyle: opts.roiStyle || null,
   });
   const strategy = tomorrowPlan.text;
 
-  return {
+  const out = {
     date: state.tradingDay,
     generatedAt: Date.now(),
+    version: 3,
     market: {
       indices: t.indices || [],
       amount2m: t.amount2m,
-      amountDeltaPct: t.amountDeltaPct,
+      amountDeltaPct: micro.amountDeltaPct,
       advancers: t.advancers, decliners: t.decliners, flat: t.flat,
+      medianPct: micro.medianPct,
+      arms: micro.arms,
+      armsText: micro.armsText,
+      volPrice: micro.volPrice,
     },
     emotion: {
       ztCount: t.ztCount, dtCount: t.dtCount, zbCount: t.zbCount,
@@ -481,14 +762,25 @@ export function buildReview(state, phase) {
       lianbanDist: t.lianbanDist,
       premium: t.premium, jinji: t.jinji, env: t.env,
       cycleStage: stage, cycleDesc: stageDesc,
+      pro: emoPro,
+    },
+    micro,
+    intel: {
+      futu: futuIntel,
+      margin: marginIntel,
+      lhbDate: lhbIntel?.date || null,
     },
     themes, ladder, watchTomorrow, strategy,
     tomorrowPlan,
     deep: { lifecycle, zhaAttr, forecast },
   };
+  reviewMemCache = { key: cacheKey, at: Date.now(), data: out };
+  return out;
 }
 
-// 收盘后自动落盘（每个交易日一次）
+// 两段式盘后定稿：
+//   v1 (15:05+)：收盘快报第一时间落盘，保证复盘立即可看；
+//   v2 (17:30+)：中金所期指席位(15:30+)、龙虎榜(16:30+)、公告解禁齐备后自动升级完整终稿（保留 v1Verdict 审计留痕）。
 export function saveReviewIfNeeded(state, phase) {
   try {
     if (phase !== 'closed') return null;
@@ -501,16 +793,38 @@ export function saveReviewIfNeeded(state, phase) {
     if (dow === 0 || dow === 6 || minutes < 905) return null;
     fs.mkdirSync(DIR, { recursive: true });
     const file = path.join(DIR, `${ymd}.json`);
-    if (fs.existsSync(file)) return null;
-    const review = buildReview(state, phase);
-    if (!review.emotion.ztCount && !review.market.indices.length) return null;
-    // P0-B：15:05 这份一次写入、不再覆盖的存档，就是 T+1 盘前唯一可信的「T-1 定稿复盘」。
-    // 打上 final 标记，供 reviewfinal.js 识别；wx 保证并发下也不会被二次覆盖。
-    const final = { ...review, final: true, finalizedAt: Date.now(), finalSource: 'auto-1505' };
-    fs.writeFileSync(file, JSON.stringify(final), { flag: 'wx' });
-    console.log('[review] 已生成收盘定稿复盘', ymd);
-    // 返回明日应对档位，供调度层推手机（2026-11-06 复盘定稿推送）
-    return review.tomorrowPlan?.verdict?.action || '已生成';
+
+    if (!fs.existsSync(file)) {
+      const review = buildReview(state, phase);
+      if (!review.emotion.ztCount && !review.market.indices.length) return null;
+      const finalStage = minutes >= 1050 ? 'v2-1730' : 'v1-1505';
+      const final = { ...review, final: true, finalStage, finalizedAt: Date.now(), finalSource: `auto-${finalStage}` };
+      fs.writeFileSync(file, JSON.stringify(final), { flag: 'wx' });
+      console.log(`[review] 已生成收盘定稿复盘(${finalStage})`, ymd);
+      return review.tomorrowPlan?.verdict?.action || '已生成';
+    }
+
+    // 17:30 后若已有 v1-1505 初稿，则合入盘后期指/龙虎榜自动升级为 v2-1730 完整终稿（仅升级一次）
+    if (minutes >= 1050) {
+      const existing = JSON.parse(fs.readFileSync(file, 'utf8'));
+      if (existing.finalStage !== 'v2-1730' && existing.date === ymd) {
+        const review = buildReview(state, phase);
+        if (!review.emotion.ztCount && !review.market.indices.length) return null;
+        const upgraded = {
+          ...review,
+          final: true,
+          finalStage: 'v2-1730',
+          finalizedAt: Date.now(),
+          finalSource: 'auto-v2-1730',
+          v1FinalizedAt: existing.finalizedAt || null,
+          v1Verdict: existing.tomorrowPlan?.verdict?.action || null,
+        };
+        fs.writeFileSync(file, JSON.stringify(upgraded));
+        console.log('[review] 已合入盘后期指/龙虎榜，升级完整终稿(v2-1730)', ymd);
+        return null; // v2 静默升级，不重复推送打扰
+      }
+    }
+    return null;
   } catch (e) {
     console.error('[review]', e.message);
   }
@@ -525,10 +839,80 @@ export function reviewDates() {
   }
 }
 
+export function normalizeSavedReview(rev) {
+  if (!rev || !rev.tomorrowPlan?.verdict) return rev;
+  const tp = rev.tomorrowPlan;
+  if (tp.verdict.posHint && Array.isArray(tp.avoidTargets)) return rev;
+
+  // 兼容旧版 15:05 存档：消除「空仓观望却同时挂着不接力/可上选票」的自相矛盾
+  const em = rev.emotion || {};
+  const ztCnt = em.ztCount || 0;
+  const premAvg = em.premium?.avg ?? null;
+  const envTotal = em.env?.total ?? 0;
+  const go = tp.directions?.go || [];
+  const isSwitch = tp.verdict.level === 'freeze'
+    && em.cycleStage !== '退潮' && em.cycleStage !== '冰点'
+    && ztCnt >= 40 && (premAvg == null || premAvg >= 1.5) && envTotal >= 48 && go.length > 0;
+
+  const nextVerdict = isSwitch
+    ? {
+        level: 'cool',
+        action: '避高就低',
+        posHint: '总仓 ≤3 成 · 只做低位发酵主线 1~2 板，严禁接力高位板',
+        reasons: [
+          `高标断板但低位赚钱效应仍强（涨停 ${ztCnt} 家 · 昨涨停溢价 +${premAvg ?? 0}%）→ 高低切换`,
+          ...(tp.verdict.reasons || []).slice(1, 3),
+        ],
+      }
+    : {
+        ...tp.verdict,
+        posHint: tp.verdict.action === '空仓观望' ? '总仓 0 · 严守空仓，只看不做' : undefined,
+      };
+
+  const actionable = [];
+  const avoidTargets = [];
+  const seen = new Set();
+  for (const t of tp.targets || []) {
+    if (!t?.code || seen.has(t.code)) continue;
+    seen.add(t.code);
+    if (nextVerdict.level === 'freeze' || t.nextDay?.level === 'avoid' || (isSwitch && (t.lianban || 0) >= 3)) {
+      avoidTargets.push(t);
+    } else {
+      actionable.push(t);
+    }
+  }
+  // 高低切换期，从发酵主线自动补入最强 2 板核心
+  if (isSwitch) {
+    const mainSet = new Set(go.map((g) => g.direction));
+    for (const th of rev.themes || []) {
+      if (!mainSet.has(th.industry)) continue;
+      const two = (th.stocks || []).find((s) => (s.lianban || 1) === 2 && !seen.has(s.code));
+      if (two) {
+        seen.add(two.code);
+        actionable.unshift({
+          code: two.code, name: two.name, role: '主线低位核心(2板)',
+          lianban: 2, quality: null, industry: th.industry,
+          nextDay: { level: 'chase', text: '主线2板换手龙：竞价高开 2%~5% 带量看弱转强，跌破均价线放弃' },
+          brief: '主线2板核心：竞价高开 2%~5% 带量看弱转强，跌破分时均价放弃',
+        });
+      }
+    }
+  }
+  return {
+    ...rev,
+    tomorrowPlan: {
+      ...tp,
+      verdict: nextVerdict,
+      targets: actionable.slice(0, 5),
+      avoidTargets: avoidTargets.slice(0, 4),
+    },
+  };
+}
+
 export function reviewByDate(date) {
   try {
     if (!/^\d{8}$/.test(date)) return null;
-    return JSON.parse(fs.readFileSync(path.join(DIR, `${date}.json`), 'utf8'));
+    return normalizeSavedReview(JSON.parse(fs.readFileSync(path.join(DIR, `${date}.json`), 'utf8')));
   } catch {
     return null;
   }
@@ -539,7 +923,7 @@ export function latestSavedReview() {
   try {
     const files = fs.readdirSync(DIR).filter((f) => f.endsWith('.json')).sort();
     if (!files.length) return null;
-    return JSON.parse(fs.readFileSync(path.join(DIR, files.at(-1)), 'utf8'));
+    return normalizeSavedReview(JSON.parse(fs.readFileSync(path.join(DIR, files.at(-1)), 'utf8')));
   } catch {
     return null;
   }
@@ -582,8 +966,11 @@ function modeFor(stage, lianban, isTheme, strongDay) {
 }
 
 export async function buildPlans(codes, state) {
-  const rows = await getQuotes(codes.slice(0, 6)).catch(() => []);
-  const byCode = new Map(rows.map((r) => [r.code, r]));
+  const rows = await Promise.race([
+    getQuotes(codes.slice(0, 6)).catch(() => []),
+    new Promise((r) => setTimeout(() => r([]), 3500)),
+  ]);
+  const byCode = new Map((rows || []).map((r) => [r.code, r]));
   const prevZtMap = new Map((state.pools.prevZt || []).map((z) => [z.code, z.lianban || 1]));
   const today = new Date().toLocaleDateString('sv-SE', { timeZone: 'Asia/Shanghai' });
 

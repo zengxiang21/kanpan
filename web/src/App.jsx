@@ -1,4 +1,25 @@
-﻿import { useCallback, useEffect, useRef, useState } from 'react';
+﻿import { Component, Suspense, useCallback, useEffect, useRef, useState } from 'react';
+
+class PageErrorBoundary extends Component {
+  constructor(props) { super(props); this.state = { err: null }; }
+  static getDerivedStateFromError(err) { return { err }; }
+  componentDidUpdate(prevProps) {
+    if (prevProps.resetKey !== this.props.resetKey && this.state.err) this.setState({ err: null });
+  }
+  render() {
+    if (this.state.err) {
+      const msg = String(this.state.err?.message || this.state.err || '页面加载异常');
+      const isChunk = /Loading chunk|Failed to fetch dynamically imported module|Importing a module script failed/i.test(msg);
+      return (
+        <div className="empty" style={{ padding: 24 }}>
+          <div style={{ marginBottom: 8 }}>{isChunk ? '前端资源已更新，需刷新加载最新版本' : `页面加载出错：${msg}`}</div>
+          <button type="button" className="mini active-mini" onClick={() => location.reload()}>↻ 刷新页面</button>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
 import { connect } from './lib/stream.js';
 import { fmtTime, PHASE_LABEL } from './lib/format.js';
 import { CLOUD } from './lib/api.js';
@@ -81,9 +102,11 @@ export default function App() {
   const [navMode, setNavMode] = useState(initialNavMode);
   const [route, setRoute] = useState(() => {
     const h = parseHash();
-    if (h.page && findPage(h.page)) {
-      const p = findPage(h.page);
-      return { page: h.page, tab: p.single ? 'main' : (h.tab || p.defaultTab), anchor: h.anchor };
+    if (h.page) {
+      const p = PAGES.find((x) => x.key === h.page);
+      if (p) return { page: p.key, tab: p.single ? 'main' : (h.tab || p.defaultTab), anchor: h.anchor };
+      const a = resolveAlias(h.page);
+      if (a) return { page: a.page, tab: a.tab, anchor: h.anchor };
     }
     return { ...defaultRoute(), anchor: h.anchor };
   });
@@ -124,10 +147,18 @@ export default function App() {
   useEffect(() => {
     const onHash = () => {
       const h = parseHash();
-      if (!h.page || !findPage(h.page)) return;
-      const p = findPage(h.page);
-      setRoute({ page: h.page, tab: p.single ? 'main' : (h.tab || p.defaultTab), anchor: h.anchor });
-      setNavMode('compact');
+      if (!h.page) return;
+      const p = PAGES.find((x) => x.key === h.page);
+      if (p) {
+        setRoute({ page: p.key, tab: p.single ? 'main' : (h.tab || p.defaultTab), anchor: h.anchor });
+        setNavMode('compact');
+        return;
+      }
+      const a = resolveAlias(h.page);
+      if (a) {
+        setRoute({ page: a.page, tab: a.tab, anchor: h.anchor });
+        setNavMode('compact');
+      }
     };
     window.addEventListener('hashchange', onHash);
     return () => window.removeEventListener('hashchange', onHash);
@@ -331,17 +362,21 @@ export default function App() {
           // 外盘期货（code 形如 hf_NQ）与 A 股是两套数据源，分流到各自的详情页
           String(stock.code).startsWith('hf_')
             ? <FutureDetail code={stock.code} name={stock.name} onBack={closeStock} />
-            : <StockDetail code={stock.code} name={stock.name} onBack={closeStock} onWatch={addWatch} />
+            : <StockDetail code={stock.code} name={stock.name} onBack={closeStock} onWatch={addWatch} onOpenStock={openStock} />
         ) : (
           <>
             {showStrip && <IndexStrip tick={tick} />}
-            {navMode === 'compact' && shellPage ? (
-              <PageShell page={shellPage} activeTab={route.tab} onTab={gotoTab} onSearch={() => setSearchOpen(true)}>
-                {ActiveComp && <ActiveComp {...pageProps} />}
-              </PageShell>
-            ) : (
-              ActiveComp && <ActiveComp {...pageProps} />
-            )}
+            <PageErrorBoundary resetKey={`${navMode}:${classicTab}:${route.page}:${route.tab}`}>
+              <Suspense fallback={<div className="empty" style={{ padding: 24 }}>页面加载中…</div>}>
+                {navMode === 'compact' && shellPage ? (
+                  <PageShell page={shellPage} activeTab={route.tab} onTab={gotoTab} onSearch={() => setSearchOpen(true)}>
+                    {ActiveComp && <ActiveComp {...pageProps} />}
+                  </PageShell>
+                ) : (
+                  ActiveComp && <ActiveComp {...pageProps} />
+                )}
+              </Suspense>
+            </PageErrorBoundary>
           </>
         )}
       </main>

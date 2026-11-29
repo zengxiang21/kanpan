@@ -9,6 +9,7 @@
 //   流通市值弹性 · 未炸板 · 题材热度(同行业涨停家数) · 题材生命周期阶段 · 量比
 import { themeLifecycle } from './review.js';
 import { buildVolRatioMap, volMetricOf, volFields } from './volmetrics.js';
+import { riskOf } from './riskgate.js';
 
 const TOP_N = 3;        // 精选只推 3 只
 const LIST_N = 8;       // 完整排序列表长度
@@ -43,9 +44,18 @@ function sealFundScore(sealFund) {
  */
 export function scoreFirstBan(z, ctx) {
   const { indCount, lcMap, sweepMap, volMap } = ctx;
-  const ind = z.industry || '其他';
-  const indN = indCount.get(ind) || 1;
-  const lc = lcMap.get(ind);
+  const rawInd = z.industry || '其他';
+  const tags = [
+    ...(Array.isArray(z.kplTags) ? z.kplTags : typeof z.kplTags === 'string' && z.kplTags ? z.kplTags.split(/[、,，/ ]+/) : []),
+    ...(Array.isArray(z.themes) ? z.themes : []),
+  ].map((t) => String(t || '').trim()).filter((t) => t.length >= 2);
+  let ind = rawInd;
+  let indN = indCount.get(rawInd) || 1;
+  for (const tag of new Set(tags)) {
+    const cnt = indCount.get(tag) || 0;
+    if (cnt > indN && cnt >= 3) { indN = cnt; ind = tag; }
+  }
+  const lc = lcMap.get(ind) || lcMap.get(rawInd);
   const sweep = sweepMap.get(z.code);
   const turnover = z.turnover ?? sweep?.turnover ?? null;
   const floatCap = z.floatCap ?? sweep?.floatCap ?? null;
@@ -126,11 +136,18 @@ export function buildFirstBanPicks(state) {
   const sweepMap = new Map((state?.marketSweep?.rows || []).map((r) => [r.code, r]));
   const ctx = { volMap: buildVolRatioMap(state), sweepMap };
 
-  // 题材热度（同行业涨停家数）与生命周期阶段
+  // 题材热度（同行业或同主流概念标签涨停家数取高者）与生命周期阶段
   const indCount = new Map();
   for (const z of zt) {
     const k = z.industry || '其他';
     indCount.set(k, (indCount.get(k) || 0) + 1);
+    const tags = [
+      ...(Array.isArray(z.kplTags) ? z.kplTags : typeof z.kplTags === 'string' && z.kplTags ? z.kplTags.split(/[、,，/ ]+/) : []),
+      ...(Array.isArray(z.themes) ? z.themes : []),
+    ].map((t) => String(t || '').trim()).filter((t) => t.length >= 2);
+    for (const tag of new Set(tags)) {
+      if (tag !== k) indCount.set(tag, (indCount.get(tag) || 0) + 1);
+    }
   }
   const lcMap = new Map(themeLifecycle(zt, zb, prevZt).map((l) => [l.industry, l]));
 
@@ -138,7 +155,7 @@ export function buildFirstBanPicks(state) {
   const out = [];
   for (const z of zt) {
     if ((z.lianban || 1) !== 1) continue;          // 只要首板
-    if (/ST/i.test(z.name || '')) continue;        // 排除 ST
+    if (/ST/i.test(z.name || '') || riskOf(z).pass) continue; // 排除 ST 与统一避雷
     const s = scoreFirstBan(z, ctx2);
     out.push({
       code: z.code, name: z.name, industry: s.industry,

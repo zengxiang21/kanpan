@@ -136,15 +136,47 @@ export function buildLeaderPool(pools, day, persist = true) {
   const todaySet = new Set(zt.map((z) => z.code));
   const brokenToday = prevZt.filter((z) => !todaySet.has(z.code));
 
-  // ---- 按题材分组（只留有连板高度的，首板不参与龙头分层）----
+  // ---- 按题材分组（支持跨行业主线概念聚合：若同概念标签有 >=2 只连板股或 >=3 只涨停股，解决跨行业龙头被误判为孤军的问题）----
+  const conceptPeers = new Map();
+  for (const z of zt) {
+    const tags = [
+      ...(Array.isArray(z.kplTags) ? z.kplTags : typeof z.kplTags === 'string' && z.kplTags ? z.kplTags.split(/[、,，/ ]+/) : []),
+      ...(Array.isArray(z.themes) ? z.themes : []),
+    ].map((t) => String(t || '').trim()).filter((t) => t.length >= 2);
+    for (const tag of new Set(tags)) {
+      conceptPeers.set(tag, (conceptPeers.get(tag) || 0) + 1);
+    }
+  }
+  const indCounts = new Map();
+  for (const z of zt) {
+    const ind = z.industry || '其他';
+    indCounts.set(ind, (indCounts.get(ind) || 0) + 1);
+  }
+  const effectiveThemeOf = (z) => {
+    const ind = z.industry || '其他';
+    const indCnt = indCounts.get(ind) || 0;
+    const tags = [
+      ...(Array.isArray(z.kplTags) ? z.kplTags : typeof z.kplTags === 'string' && z.kplTags ? z.kplTags.split(/[、,，/ ]+/) : []),
+      ...(Array.isArray(z.themes) ? z.themes : []),
+    ].map((t) => String(t || '').trim()).filter((t) => t.length >= 2);
+    let bestTag = null, bestCnt = 0;
+    for (const tag of new Set(tags)) {
+      const c = conceptPeers.get(tag) || 0;
+      if (c > bestCnt) { bestCnt = c; bestTag = tag; }
+    }
+    // 当该股所属东财二级行业仅 1~2 只涨停（看似孤军），但其所属概念题材全市场有 >=3 只涨停且多于行业家数时，按主线概念聚类
+    if (bestTag && bestCnt >= 3 && bestCnt > indCnt && indCnt <= 2) return bestTag;
+    return ind;
+  };
+
   const byIndustry = new Map();
   for (const z of zt) {
     const lb = z.lianban || 1;
     if (lb < 2) continue;
-    const ind = z.industry || '其他';
+    const ind = effectiveThemeOf(z);
     let g = byIndustry.get(ind);
     if (!g) { g = { industry: ind, stocks: [] }; byIndustry.set(ind, g); }
-    g.stocks.push(z);
+    g.stocks.push({ ...z, industry: ind, rawIndustry: z.industry || '其他' });
   }
 
   const themes = [...byIndustry.values()]

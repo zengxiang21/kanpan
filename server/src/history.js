@@ -107,39 +107,111 @@ async function fetchKlineSina(code) {
   return d.map((b) => [b.day, +b.open, +b.close, +b.high, +b.low, +b.volume]);
 }
 
-// 下载/更新一批股票；todayFilter: 已有该日期最新bar的股票跳过（增量）
-async function downloadBatch(codes, lastDate, delayMs) {
-  let ok = 0, fail = 0;
-  for (const code of codes) {
-    const mine = historyState.bars[code];
-    // 2026-11-12 修：新鲜度除日期外还需 bar 数量达标——BARS 80→160 后，80 根旧数据被日期判重跳过，永远升不上 160
-    if (lastDate && mine && mine.length && mine.at(-1)[0] === lastDate && mine.length >= BARS - 5) {
-      ok++; // 已是最新且足量，增量跳过
-      continue;
-    }
-    if (!lastDate && mine && mine.length >= BARS - 5) {
-      ok++; // 断点续传：中断后重启，已有完整历史的不再重拉
-      continue;
-    }
+// 探测远端真实最新交易日（用高流动性标杆股探测，避免拿本地旧 lastBarDate 判重导致永久跳过更新）
+async function probeLatestBarDate() {
+  for (const probeCode of ['000001', '600519']) {
     try {
-      if (Date.now() < breaker.txDownUntil) throw new Error('tx熔断中');
-      historyState.bars[code] = await fetchKlineTencent(code);
-      ok++;
-    } catch {
-      try {
-        historyState.bars[code] = await fetchKlineSina(code);
-        ok++;
-      } catch {
-        fail++;
-      }
-    }
-    historyState.progress.done++;
-    if (ok % 200 === 0) saveHistory(); // 阶段性落盘
-    if (delayMs) await new Promise((r) => setTimeout(r, delayMs));
+      const bars = Date.now() < breaker.txDownUntil
+        ? await fetchKlineSina2(probeCode, 5)
+        : await fetchKlineTencent2(probeCode, 5).catch(() => fetchKlineSina2(probeCode, 5));
+      const d = bars?.at(-1)?.[0];
+      if (d && /^\d{4}-\d{2}-\d{2}$/.test(d)) return d;
+    } catch { /* try next */ }
   }
+  return null;
+}
+
+// 下载/更新一批股票；targetDate: 已有该日期最新bar且足量的股票跳过（增量）
+async function downloadBatch(codes, targetDate, delayMs, concurrency = 4) {
+  let ok = 0, fail = 0, fetched = 0;
+  let idx = 0;
+  const worker = async () => {
+    while (idx < codes.length) {
+      const code = codes[idx++];
+      const mine = historyState.bars[code];
+      // 2026-11-12 修：新鲜度除日期外还需 bar 数量达标
+      if (targetDate && mine && mine.length && mine.at(-1)[0] >= targetDate && mine.length >= BARS - 5) {
+        ok++;
+        historyState.progress.done++;
+        continue;
+      }
+      if (!targetDate && mine && mine.length >= BARS - 5) {
+        ok++;
+        historyState.progress.done++;
+        continue;
+      }
+      try {
+        if (Date.now() < breaker.txDownUntil) throw new Error('tx熔断中');
+        historyState.bars[code] = await fetchKlineTencent(code);
+        breaker.txFails = 0;
+        ok++;
+        fetched++;
+      } catch (e) {
+        if (Date.now() >= breaker.txDownUntil) {
+          breaker.txFails++;
+          if (breaker.txFails >= 5) {
+            breaker.txDownUntil = Date.now() + 30 * 60_000;
+            console.warn('[history] 批量同步腾讯K线熔断 30 分钟 → 切新浪:', e.message);
+          }
+        }
+        try {
+          historyState.bars[code] = await fetchKlineSina(code);
+          ok++;
+          fetched++;
+        } catch {
+          fail++;
+        }
+      }
+      historyState.progress.done++;
+      if (fetched > 0 && fetched % 300 === 0) saveHistory(); // 阶段性落盘
+      if (delayMs) await new Promise((r) => setTimeout(r, delayMs));
+    }
+  };
+  await Promise.all(Array.from({ length: Math.max(1, concurrency) }, worker));
   historyState.progress.ok += ok;
   historyState.progress.fail += fail;
-  return { ok, fail };
+  return { ok, fail, fetched };
+}
+
+// 内部执行一次全量/增量同步（由启动或收盘后刷新触发）
+function runHistorySync(getCodes, { isFresh = false } = {}) {
+  if (historyState.progress.running) return;
+  historyState.progress.running = true;
+  (async () => {
+    try {
+      // 等待全市场扫描给出股票清单
+      let codes = null;
+      for (let i = 0; i < 120 && !codes; i++) {
+        codes = getCodes();
+        if (!codes) await new Promise((r) => setTimeout(r, 5000));
+      }
+      if (!codes || !codes.length) {
+        console.error('[history] 拿不到全市场清单，放弃');
+        return;
+      }
+      const remoteDate = await probeLatestBarDate();
+      const targetDate = remoteDate || (isFresh ? null : historyState.meta.lastBarDate);
+      historyState.progress = { running: true, done: 0, total: codes.length, ok: 0, fail: 0 };
+      console.log(`[history] 开始${isFresh ? '收盘增量' : '启动'}同步 ${codes.length} 只日线 · 远端最新=${remoteDate || '未知'} · 本地最新=${historyState.meta.lastBarDate || '无'}`);
+      const p = historyState.progress;
+      const CHUNK = 500;
+      let totalFetched = 0;
+      for (let i = 0; i < codes.length; i += CHUNK) {
+        const res = await downloadBatch(codes.slice(i, i + CHUNK), targetDate, 0, 4);
+        totalFetched += res.fetched;
+        if (res.fetched > 0 || i + CHUNK >= codes.length) {
+          console.log(`[history] ${p.done}/${p.total} ok=${p.ok} fail=${p.fail} fetched=${totalFetched}`);
+        }
+      }
+      const dates = Object.values(historyState.bars).map((b) => (b.length ? b.at(-1)[0] : '')).sort();
+      historyState.meta.lastBarDate = dates.at(-1) || historyState.meta.lastBarDate || null;
+      historyState.meta.updatedAt = Date.now();
+      if (totalFetched > 0 || !historyState.loaded) saveHistory();
+      console.log('[history] 完成 · 最新bar', historyState.meta.lastBarDate, '· 覆盖', Object.keys(historyState.bars).length, '只 · 本次更新', totalFetched, '只');
+    } finally {
+      historyState.progress.running = false;
+    }
+  })();
 }
 
 // 用全市场股票清单触发全量/增量更新（清单来自备源全市场扫描）
@@ -148,74 +220,61 @@ export function ensureHistoryStarted(getCodes) {
   if (started) return;
   started = true;
   // 先载磁盘缓存（2026-11-06）：此前每次重启都从零下载，启动后 3-5 分钟历史功能全瞎；
-  // 载入后 downloadBatch 按断点续传/增量基准工作，秒级可用
+  // 载入后 downloadBatch 按远端最新交易日增量更新，已最新的秒级跳过
   loadHistory();
-  (async () => {
-    // 等待全市场扫描给出股票清单
-    let codes = null;
-    for (let i = 0; i < 120 && !codes; i++) {
-      codes = getCodes();
-      if (!codes) await new Promise((r) => setTimeout(r, 5000));
-    }
-    if (!codes) {
-      console.error('[history] 拿不到全市场清单，放弃');
-      return;
-    }
-    historyState.progress = { running: true, done: 0, total: codes.length, ok: 0, fail: 0 };
-    console.log('[history] 开始下载/更新', codes.length, '只日线…');
-    const p = historyState.progress;
-    const CHUNK = 500;
-    for (let i = 0; i < codes.length; i += CHUNK) {
-      const lastDate = historyState.meta.lastBarDate;
-      await downloadBatch(codes.slice(i, i + CHUNK), lastDate, 0);
-      console.log(`[history] ${p.done}/${p.total} ok=${p.ok} fail=${p.fail}`);
-    }
-    const dates = Object.values(historyState.bars).map((b) => (b.length ? b.at(-1)[0] : '')).sort();
-    historyState.meta.lastBarDate = dates.at(-1) || null;
-    historyState.meta.updatedAt = Date.now();
-    saveHistory();
-    p.running = false;
-    console.log('[history] 完成 · 最新bar', historyState.meta.lastBarDate, '· 覆盖', historyState.meta.count, '只');
-  })();
+  runHistorySync(getCodes, { isFresh: false });
 }
 
-// 收盘后补当日bar（供调度器调用）
+// 收盘后补当日bar（供调度器调用；2026-11-26 修：不再被 started 锁死，可跨日重复触发）
 export function ensureHistoryFresh(getCodes) {
-  if (!historyState.loaded && !Object.keys(historyState.bars).length) return;
+  if (!historyState.loaded && !Object.keys(historyState.bars).length) loadHistory();
   if (historyState.progress.running) return;
-  ensureHistoryStarted(getCodes);
+  runHistorySync(getCodes, { isFresh: true });
 }
 
-// 转债日线补充通道（2026-11-11）
-// 转债代码 11/12/13 开头，与股票共用 historyState.bars（代码段不冲突），
-// 让异动提醒 / 形态扫描等依赖日线的模块也能覆盖可转债。
-let bondStarted = false;
-export function ensureBondHistoryStarted(getBondCodes) {
-  if (bondStarted) return;
-  bondStarted = true;
+// 转债日线补充与每日增量更新通道（2026-11-26 修：同时校验最新交易日，避免旧bar永久不更新）
+let bondRunning = false;
+let bondSyncedDate = null;
+export function ensureBondHistoryStarted(getBondCodes, { forceFresh = false } = {}) {
+  if (bondRunning) return;
   if (!historyState.loaded) loadHistory();
+  const today = new Date().toLocaleDateString('sv-SE', { timeZone: 'Asia/Shanghai' });
+  if (!forceFresh && bondSyncedDate === today) return;
+  bondRunning = true;
   (async () => {
-    let codes = null;
-    for (let i = 0; i < 60 && !codes; i++) {
-      codes = getBondCodes();
-      if (!codes) await new Promise((r) => setTimeout(r, 3000));
+    try {
+      let codes = null;
+      for (let i = 0; i < 60 && !codes; i++) {
+        codes = getBondCodes();
+        if (!codes) await new Promise((r) => setTimeout(r, 3000));
+      }
+      if (!codes || !codes.length) { console.log('[history] 拿不到转债清单，跳过转债日线'); return; }
+      const remoteDate = await probeLatestBarDate();
+      const targetDate = remoteDate || historyState.meta.lastBarDate || null;
+      // 缺线或最后交易日落后远端最新日 → 增量更新
+      const todo = codes.filter((c) => {
+        const mine = historyState.bars[c];
+        if (!mine || !mine.length) return true;
+        if (targetDate && mine.at(-1)[0] < targetDate) return true;
+        return mine.length < Math.min(60, BARS - 5);
+      });
+      if (!todo.length) {
+        bondSyncedDate = today;
+        console.log('[history] 转债日线已是最新', codes.length, '只 ·', targetDate || '');
+        return;
+      }
+      console.log(`[history] 开始增量更新转债日线 ${todo.length}/${codes.length} 只 · 目标日=${targetDate || '无'}…`);
+      const CHUNK = 150;
+      let totalFetched = 0;
+      for (let i = 0; i < todo.length; i += CHUNK) {
+        const res = await downloadBatch(todo.slice(i, i + CHUNK), targetDate, 0, 4);
+        totalFetched += res.fetched;
+        if (res.fetched > 0) saveHistory();
+      }
+      bondSyncedDate = today;
+      console.log(`[history] 转债日线完成 · 本次更新 ${totalFetched} 只 · 总覆盖 ${Object.keys(historyState.bars).length} 只（股+债）`);
+    } finally {
+      bondRunning = false;
     }
-    if (!codes || !codes.length) { console.log('[history] 拿不到转债清单，跳过转债日线'); return; }
-    // 只下当前还没有日线的（增量：已有 80 根的不重拉）
-    const todo = codes.filter((c) => !(historyState.bars[c] && historyState.bars[c].length >= BARS - 5));
-    if (!todo.length) { console.log('[history] 转债日线已是最新', codes.length, '只'); return; }
-    console.log('[history] 开始下载转债日线', todo.length, '只…');
-    const p = { running: true, done: 0, total: todo.length, ok: 0, fail: 0 };
-    const CHUNK = 200;
-    for (let i = 0; i < todo.length; i += CHUNK) {
-      await downloadBatch(todo.slice(i, i + CHUNK), null, 0);
-      console.log(`[history] 转债 ${p.done}/${p.total} ok=${p.ok} fail=${p.fail}`);
-      saveHistory(); // 转债量小，每批落盘，避免中途被杀全丢
-    }
-    const dates = Object.values(historyState.bars).map((b) => (b.length ? b.at(-1)[0] : '')).sort();
-    historyState.meta.lastBarDate = dates.at(-1) || null;
-    historyState.meta.updatedAt = Date.now();
-    saveHistory();
-    console.log('[history] 转债日线完成 ·', Object.keys(historyState.bars).length, '只（股+债）');
   })();
 }

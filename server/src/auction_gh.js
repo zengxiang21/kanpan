@@ -29,7 +29,7 @@ function limitRate(code) { const c = String(code); return (c.startsWith('30') ||
 function barsOf(code) {
   const b = historyState.bars[code];
   if (!b || b.length < 25) return null;
-  const today = new Date().toLocaleDateString('sv-SE', { timeZone: 'Asia/Shanghai' });
+  const today = new Date().toLocaleDateString('sv-SE', { timeZone: 'Asia/Shanghai' }).replace(/-/g, '');
   let rows = b.map((x) => ({ d: String(x[0]).replace(/-/g, ''), o: +x[1], c: +x[2], h: +x[3], l: +x[4], v: +x[5] }));
   if (rows.length && rows[rows.length - 1].d === today) rows = rows.slice(0, -1);
   return rows.length >= 22 ? rows : null;
@@ -162,15 +162,17 @@ export function buildGhAuction(state, auction) {
     const bars = barsOf(r.code); if (!bars) continue;
     if (riskOf(r).pass) continue;   // 统一避雷：命中的票不进 GitHub 策略榜
     const w = whScore(r, bars);
-    // 防大面硬风控（2026-11-12）：命中即从 Top8 剔除，进 Vetoed 名单透明展示
+    // 防大面硬风控（2026-11-12）：命中即从 wanglonggg Top8 剔除，进 Vetoed 名单；不影响独立的 navisfint 漏斗
     const vetoes = hardRiskVeto(r, w.ctx);
     if (vetoes.length) {
       wlVeto.push({ code: r.code, name: r.name, gap: r.gap, openTurnoverPct: r.openTurnoverPct, lianban: r.lianban, whScore: w.score, vetoes });
-      continue;
+    } else {
+      wl.push({ code: r.code, name: r.name, gap: r.gap, openTurnoverPct: r.openTurnoverPct, amount: r.amount, lianban: r.lianban, whScore: w.score, reasons: w.reasons.slice(0, 4) });
     }
-    wl.push({ code: r.code, name: r.name, gap: r.gap, openTurnoverPct: r.openTurnoverPct, amount: r.amount, lianban: r.lianban, whScore: w.score, reasons: w.reasons.slice(0, 4) });
-    const n = navi(r, bars);
-    if (n.pass) nv.push({ code: r.code, name: r.name, gap: r.gap, openTurnoverPct: r.openTurnoverPct, checks: n.checks });
+    if (!NAVI_GATE.mainBoardOnly || !/^(30|68|4|8|92)/.test(String(r.code))) {
+      const n = navi(r, bars);
+      if (n.pass) nv.push({ code: r.code, name: r.name, gap: r.gap, openTurnoverPct: r.openTurnoverPct, checks: n.checks });
+    }
   }
   wl.sort((a, b) => b.whScore - a.whScore);
   nv.sort((a, b) => (b.openTurnoverPct || 0) - (a.openTurnoverPct || 0));

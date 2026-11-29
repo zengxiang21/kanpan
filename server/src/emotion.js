@@ -93,21 +93,45 @@ export function cycleStagePair(o) {
 }
 
 /**
- * ARMS（TRIN）市场宽度解读
+ * ARMS（TRIN）市场宽度解读（结合涨跌广度联合门控）
  *
- * ARMS =（上涨家数 / 下跌家数）÷（上涨成交额 / 下跌成交额）
- * - < 0.7：上涨家数占比明显高于成交额占比，量能配合上涨，市场内在动能强 → 短线环境积极
- * - 0.7 ~ 1.0：多方略占优
- * - 1.0 ~ 1.3：多空均衡偏弱
- * - > 1.3：成交额向下跌股集中，跌时吸金，亏钱效应扩散 → 控仓观望
+ * ARMS =（上涨家数 / 下跌家数）÷（上涨成交额 / 下跌成交额）= 下跌股均额 ÷ 上涨股均额
+ * 注意 A 股实战陷阱：在普跌日（如 300 涨 / 4800 跌，上涨占比 < 30%），少数逆势红盘股往往是
+ * 资金抱团的高换手题材票（单股均额远高于死水微澜的下跌股），此时 ARMS 会 < 0.5，
+ * 若不加广度门控直接判「强 / 量能配合上涨」会严重误导。
  *
  * @param {number|null} arms
+ * @param {number|null} [breadthRatio] 上涨家数 / (上涨家数 + 下跌家数)
  * @returns {string|null} 一句话解读；无数据返回 null
  */
-export function armsLabel(arms) {
+export function armsLabel(arms, breadthRatio = null) {
   if (arms == null || !Number.isFinite(arms)) return null;
-  if (arms < 0.7) return '量能配合上涨，可积极';
-  if (arms < 1.0) return '多方略占优';
+  if (breadthRatio != null && Number.isFinite(breadthRatio)) {
+    if (breadthRatio < 0.30) {
+      return arms < 0.85 ? '缩圈抱团（仅少数红盘吸金，全场普跌）' : '普跌泄气，控仓观望';
+    }
+    if (breadthRatio < 0.45) {
+      return arms < 0.85 ? '结构分化（资金抱团局部热点）' : '跌多涨少，多空偏弱';
+    }
+  }
+  if (arms < 0.7) return '放量普涨，动能强劲';
+  if (arms < 1.0) return '多方占优，良性轮动';
   if (arms <= 1.3) return '多空均衡偏弱';
   return '下跌吸金，控仓观望';
+}
+
+export function armsTag(arms, breadthRatio = null) {
+  if (arms == null || !Number.isFinite(arms)) return { tag: '', tone: 'muted' };
+  if (breadthRatio != null && Number.isFinite(breadthRatio)) {
+    if (breadthRatio < 0.30) {
+      return arms < 0.85 ? { tag: '缩圈抱团', tone: 'warn' } : { tag: '普跌偏弱', tone: 'down' };
+    }
+    if (breadthRatio < 0.45) {
+      return arms < 0.85 ? { tag: '局部抱团', tone: 'warn' } : { tag: '分化偏弱', tone: 'down' };
+    }
+  }
+  if (arms < 0.7) return { tag: '放量普涨', tone: 'up' };
+  if (arms < 1.0) return { tag: '多方占优', tone: 'up' };
+  if (arms <= 1.3) return { tag: '均衡偏弱', tone: 'muted' };
+  return { tag: '空头放量', tone: 'down' };
 }

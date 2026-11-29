@@ -15,6 +15,7 @@ import { historyState } from './history.js';
 import { buildVolRatioMap, volMetricOf, volFields } from './volmetrics.js';
 import { rankLeaders, pickFollowStocks, trapNotes } from './follow.js';
 import { buildDecision } from './decision.js';
+import { auctionSampleCheck } from './auctionsample.js';
 
 const MEDIAN_DAYS = 5;
 
@@ -116,6 +117,17 @@ export function auctionRisks(r) {
   if (r.openTurnoverPct != null && r.openTurnoverPct < RISK_GATE.weakTurnover && gap != null && gap >= RISK_GATE.weakTurnoverGap) {
     out.push({ w: 2, level: 'veto', text: `高开 ${gap.toFixed(1)}% 但竞价换手仅 ${r.openTurnoverPct}%（承接不足，开盘就砸）` });
   }
+  // 9:20→9:25 竞价分时轨迹排雷：9:20 不可撤单后价格持续被卖单砸落 ≥2.5%（撤单诱多/砸盘瀑布）
+  if (r.code) {
+    const smp = auctionSampleCheck(r.code);
+    if (smp?.trajectory === 'dump') {
+      out.push({
+        w: 2,
+        level: 'veto',
+        text: `9:20→9:25 竞价被砸 ${smp.priceSlope}%（9:20 ${smp.gap920?.toFixed?.(1) ?? '—'}% → 9:25 ${smp.gap925?.toFixed?.(1) ?? '—'}%，主力撤单/砸盘瀑布）`,
+      });
+    }
+  }
   // ---- 以下均为提示项（w=0，不参与划叉）----
   if (r.dev30 != null && r.dev30 >= RISK_GATE.dev30) {
     out.push({ w: 0, level: 'warn', text: `30日涨幅偏离 ${r.dev30.toFixed(0)}%（短线龙头特征，非否决项）` });
@@ -198,6 +210,14 @@ function scoreAuctionStock(r, dirRank, dirMeta) {
     if (gh.prevCloseQuality != null && gh.prevCloseQuality >= 0.7) { score += 5; reasons.push('昨收高位（承接强）'); }
     else if (gh.prevCloseQuality != null && gh.prevCloseQuality <= 0.3) { score -= 3; reasons.push('昨收低位（承接弱）'); }
     if (gh.drawdown20 != null && gh.drawdown20 <= -15) { score += 4; reasons.push(`距20日高 ${Math.abs(gh.drawdown20).toFixed(0)}%（反包空间）`); }
+  }
+  // 9:20→9:24→9:25 向上抢筹轨迹加分（区分真金白银点火 vs 假挂单）
+  if (r.code) {
+    const smp = auctionSampleCheck(r.code);
+    if (smp?.trajectory === 'rush') {
+      score += 12;
+      reasons.push(`9:20→9:25 阶梯向上抢筹（+${smp.priceSlope}%${smp.tailBurstRatio != null ? ` · 尾分钟量占${smp.tailBurstRatio}%` : ''}）`);
+    }
   }
   return { score: Math.round(score), reasons, risks, riskW };
 }

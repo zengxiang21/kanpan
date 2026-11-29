@@ -27,7 +27,7 @@ function bjMinNow() {
 function structFactors(code) {
   const bars = historyState.bars[code];
   if (!bars || bars.length < 23) return null;
-  const today = new Date().toLocaleDateString('sv-SE', { timeZone: 'Asia/Shanghai' });
+  const today = new Date().toLocaleDateString('sv-SE', { timeZone: 'Asia/Shanghai' }).replace(/-/g, '');
   let rows = bars.map((b) => [String(b[0]).replace(/-/g, ''), +b[3], +b[4], +b[2], +b[5]]); // date,high,low,close,vol
   if (rows.length && rows[rows.length - 1][0] === today) rows = rows.slice(0, -1);
   if (rows.length < 22) return null;
@@ -55,7 +55,7 @@ export function buildStructPool() {
   for (const code of codes) {
     if (!/^\d{6}$/.test(code)) continue;
     const c0 = code.slice(0, 3);
-    if (code.startsWith('8') || code.startsWith('4') || c0 === '830' || c0 === '431' || c0 === '430') continue; // 剔北交所
+    if (/^(8|4|92)/.test(code)) continue; // 剔北交所（含 920 新代码段）
     const f = structFactors(code);
     if (!f) continue;
     base.push({ code, ind: industryOf(code) || null, ...f });
@@ -118,33 +118,110 @@ export function intradaySignals(minute) {
   return sigs.length ? sigs : null;
 }
 
-// ---------- 主入口 ----------
+// ---------- 主入口（6并发分时提速 + 25s缓存 + A轨超跌净筹 × B轨主线弱转强双轨扫描） ----------
+let dabanCache = { at: 0, key: '', data: null };
+
+async function mapConcurrent(items, limit, fn) {
+  const results = [];
+  for (let i = 0; i < items.length; i += limit) {
+    const batch = items.slice(i, i + limit);
+    const res = await Promise.all(batch.map(fn));
+    results.push(...res);
+  }
+  return results;
+}
+
+/** B轨：主线龙头/昨板/炸板今日分时弱转强（全天站稳均价线 VWAP + 突破早盘前高放量冲板） */
+function mainlineIntradaySignals(minute) {
+  if (!minute || !minute.points || minute.points.length < 10) return null;
+  const pc = minute.prevClose;
+  if (!pc || pc <= 0) return null;
+  const pts = minute.points;
+  const last = pts[pts.length - 1];
+  const curPct = (last.price / pc - 1) * 100;
+  if (curPct < 3.5 || curPct >= 9.6) return null;
+  const aboveVwapCount = pts.filter((p) => p.avg > 0 && p.price >= p.avg * 0.998).length;
+  const vwapRatio = aboveVwapCount / pts.length;
+  if (vwapRatio < 0.7) return null; // 必须 70% 以上时间站稳分时均价线
+  const head15 = pts.slice(0, Math.min(15, pts.length - 2));
+  const morningHigh = Math.max(...head15.map((p) => p.price));
+  if (last.price < morningHigh * 0.998) return null; // 处于突破或紧贴早盘高点位置
+  return [{
+    group: 'M',
+    type: '主线弱转强',
+    gap: +((pts[0].price / pc - 1) * 100).toFixed(2),
+    vwapRatio: Math.round(vwapRatio * 100),
+    why: `站稳均价线(${Math.round(vwapRatio * 100)}%时长) · 突破早盘高点+${curPct.toFixed(1)}%冲板`,
+  }];
+}
+
 export async function dabanScan(state, phase) {
   const mode = phase === 'open' ? 'intraday' : 'preview';
+  const nowMin = bjMinNow();
+  const cacheKey = `${mode}|${Math.floor(nowMin / 1)}|${state?.marketSweep?.updatedAt || 0}`;
+  if (dabanCache.data && dabanCache.key === cacheKey && Date.now() - dabanCache.at < 25_000) {
+    return dabanCache.data;
+  }
+
   const { total, pool } = buildStructPool();
   const sweep = state?.marketSweep;
   const sweepMap = new Map((sweep?.rows || []).map((r) => [String(r.code), r]));
-  const nowMin = bjMinNow();
   const inWindow = mode === 'intraday' && nowMin >= BUY_START && nowMin <= SCAN_END;
   let signals = [];
   if (inWindow) {
-    const cand = pool
-      .map((s) => ({ s, r: sweepMap.get(s.code) }))
+    // A轨：原 V5 超跌筹码干净结构闸候选
+    const candA = pool
+      .map((s) => ({ s, r: sweepMap.get(s.code), track: 'A轨·超跌净筹' }))
       .filter((x) => x.r && Number.isFinite(x.r.pct) && x.r.pct >= 0.6 && x.r.pct < 9.5)
       .sort((a, b) => b.r.pct - a.r.pct)
-      .slice(0, 40);
-    for (const { s, r } of cand) {
+      .slice(0, 24);
+
+    // B轨：主线强板块 / 昨日涨停 / 炸板池内今日 +3.5%~+9.3% 冲板候选
+    const ztIndCount = new Map();
+    for (const z of state?.pools?.zt || []) {
+      const k = z.industry || '其他';
+      ztIndCount.set(k, (ztIndCount.get(k) || 0) + 1);
+    }
+    const topMainInds = new Set([...ztIndCount.entries()].sort((a, b) => b[1] - a[1]).slice(0, 4).map((x) => x[0]));
+    const prevZtSet = new Set((state?.pools?.prevZt || []).map((z) => String(z.code)));
+    const zbSet = new Set((state?.pools?.zb || []).map((z) => String(z.code)));
+    const seenA = new Set(candA.map((x) => x.s.code));
+
+    const candB = (sweep?.rows || [])
+      .filter((r) => {
+        const c = String(r.code);
+        if (seenA.has(c) || r.isST || /^(4|8|92)/.test(c)) return false;
+        if (!Number.isFinite(r.pct) || r.pct < 3.5 || r.pct >= 9.4) return false;
+        const ind = industryOf(c) || r.industry || '';
+        return prevZtSet.has(c) || zbSet.has(c) || topMainInds.has(ind);
+      })
+      .sort((a, b) => b.pct - a.pct)
+      .slice(0, 14)
+      .map((r) => ({
+        s: { code: String(r.code), ind: industryOf(r.code) || r.industry || null, gChip: 0.75, v5base: 0.38, neg: 0, volr5: null, zb: 0, indRank: 1 },
+        r,
+        track: 'B轨·主线弱转强',
+      }));
+
+    const allCand = [...candA, ...candB];
+    const found = await mapConcurrent(allCand, 6, async ({ s, r, track }) => {
       try {
         const minute = await getMinute(s.code);
-        const sig = intradaySignals(minute);
-        if (sig) {
-          const intra = sig.reduce((a, x) => Math.max(a, x.group === 'L' ? Math.min(1, x.pathvol / 1.5) : Math.min(1, x.gap / 7)), 0.3);
-          const v5 = +(0.5 * intra + s.v5base).toFixed(3);
-          signals.push({ code: s.code, name: r.name, price: r.price, pct: +r.pct, lianban: r.lianban || null, direction: s.ind, sigs: sig, gChip: s.gChip, v5, neg: s.neg, volr5: s.volr5 ? +s.volr5.toFixed(2) : null, zb: s.zb, indRank: s.indRank });
-        }
-      } catch { /* 取数失败跳过 */ }
-    }
-    signals.sort((a, b) => b.v5 - a.v5);
+        const sig = intradaySignals(minute) || (track.startsWith('B轨') ? mainlineIntradaySignals(minute) : null);
+        if (!sig) return null;
+        const intra = sig.reduce((a, x) => Math.max(a, x.group === 'L' ? Math.min(1, x.pathvol / 1.5) : x.group === 'M' ? 0.85 : Math.min(1, x.gap / 7)), 0.3);
+        const v5 = +(0.5 * intra + s.v5base).toFixed(3);
+        return {
+          code: s.code, name: r.name, price: r.price, pct: +r.pct,
+          lianban: r.lianban || null, direction: s.ind, track,
+          sigs: sig, gChip: s.gChip, v5, neg: s.neg,
+          volr5: s.volr5 ? +s.volr5.toFixed(2) : null, zb: s.zb, indRank: s.indRank,
+        };
+      } catch {
+        return null;
+      }
+    });
+    signals = found.filter(Boolean).sort((a, b) => b.v5 - a.v5);
   }
   const rules = {
     buyWindow: '09:31–10:30（10:30后停新买，午后信号质量低）',
@@ -166,12 +243,14 @@ export async function dabanScan(state, phase) {
   const verdict = !inWindow
     ? { act: 'preview', label: '盘前/非交易窗', note: mode === 'intraday' ? '已过10:30买入窗，今日不再开新仓（只盯持仓止损）' : `结构闸候选池已生成(${pool.length}只)；盘中信号在 09:31–10:30 自动激活` }
     : { act: picks.length ? '可半路' : '观察', label: picks.length ? `命中${picks.length}只半路信号` : '窗口内暂无命中', note: picks.length ? '按V5融合分取前3，触发即买、封不住就走' : `结构闸池${pool.length}只，暂无票触发L/G信号` };
-  return {
+  const out = {
     mode, inWindow, nowMin,
     structCount: pool.length, marketTotal: total,
     structPool: pool.slice(0, 30).map((s) => ({ code: s.code, ind: s.ind, neg: s.neg, volr5: s.volr5 ? +s.volr5.toFixed(2) : null, zb: s.zb, indRank: s.indRank, gChip: s.gChip, v5base: s.v5base })),
     signals, picks, verdict, rules, emotion,
   };
+  dabanCache = { at: Date.now(), key: cacheKey, data: out };
+  return out;
 }
 
 // ---------- ① 存档回填：对已存档信号的"触发价"算次日开/收盘溢价（复盘闭环） ----------

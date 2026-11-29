@@ -9,6 +9,7 @@ import { sinaQuotesBatch, premiumOf, covAllRank, bondSymOf } from './covbond.js'
 import { historyState } from './history.js';
 import { sendPush } from './push.js';
 import { fetchGBK } from './em.js';
+import { riskOf } from './riskgate.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ARCHIVE_DIR = path.join(__dirname, '..', 'data', 'covpick');
@@ -48,13 +49,16 @@ export async function buildCovPicks(state, opts = {}) {
   const picks = [];
   const bondCodes = []; // [sh113698,...]
   const pending = [];
+  const seenStock = new Set();
   for (const z of zt) {
+    if (/ST/i.test(z.name || '') || riskOf(z).pass) continue;
     const cov = map[z.code];
     if (!cov) continue;                                   // 只推映射表里有的正股
     const ind = z.industry || '其他';
     const sm = sealMin(z.firstSeal);
     const quick = sm != null && sm <= 10 * 60;            // 10:00 前封板 = 快速涨停
     if (!strongSet.has(ind) || !quick) continue;          // 需 强势方向 + 快速涨停
+    seenStock.add(String(z.code));
     const dc = indCount.get(ind) || 1;
     let score = 40;
     score += dc >= 5 ? 20 : dc >= 3 ? 12 : 6;             // 方向热度
@@ -68,21 +72,52 @@ export async function buildCovPicks(state, opts = {}) {
     picks.push({
       bond: cov.bond, code: cov.code || null,
       stock: z.name, stockCode: z.code, direction: ind,
+      signalType: '正股已封板',
       firstSeal: z.firstSeal ? z.firstSeal.slice(0, 5) : null,
       sealFundYi: z.sealFund ? +(z.sealFund / 1e8).toFixed(2) : null,
       zhaCount: z.zhaCount || 0, dirCount: dc,
       score: Math.min(100, score), reasons,
       stockPrice: z.price ?? null,
+      stockPct: z.pct ?? 10,
       convPrice: cov.convPrice ?? null,
       scale: cov.scale ?? null,
-      bondSym: cov.code ? bondSymOf(cov.code) : null,  // 11→sh / 12·13→sz（startsWith('1') 会把深转债判错市）
+      bondSym: cov.code ? bondSymOf(cov.code) : null,
     });
     if (cov.code) bondCodes.push(cov.code);
     pending.push(picks[picks.length - 1]);
   }
+
+  // 新增「正股冲板半路先手（主板+6.5%~9.7% / 双创+13%~19.7%）」：避免正股封死后转债已被量化顶到脉冲最高点才追高
+  for (const r of state?.marketSweep?.rows || []) {
+    const code = String(r.code || '');
+    if (seenStock.has(code) || !map[code] || r.isST || riskOf(r).pass) continue;
+    const lim = /^(30|68)/.test(code) ? 20 : 10;
+    if (!Number.isFinite(r.pct) || r.pct < lim * 0.65 || r.pct >= lim - 0.3) continue;
+    const ind = r.industry || '其他';
+    if (strongSet.size && !strongSet.has(ind)) continue;
+    const cov = map[code];
+    const dc = indCount.get(ind) || 1;
+    const score = Math.min(92, 42 + (dc >= 3 ? 12 : 6) + Math.round((r.pct - 6) * 6));
+    picks.push({
+      bond: cov.bond, code: cov.code || null,
+      stock: r.name, stockCode: code, direction: ind,
+      signalType: '🚀 冲板半路先手',
+      firstSeal: '冲板中',
+      sealFundYi: null,
+      zhaCount: 0, dirCount: dc,
+      score,
+      reasons: [`正股冲板半路 +${r.pct.toFixed(1)}%（封板前先手潜伏，防封板瞬间脉冲尖顶）`, `${ind} 强势方向（${dc} 家涨停）`],
+      stockPrice: r.price ?? null,
+      stockPct: r.pct,
+      convPrice: cov.convPrice ?? null,
+      scale: cov.scale ?? null,
+      bondSym: cov.code ? bondSymOf(cov.code) : null,
+    });
+    if (cov.code) bondCodes.push(cov.code);
+  }
   picks.sort((a, b) => b.score - a.score);
 
-  // ── 转债维度（2026-11-10 升级）：现价/当日涨幅/实时溢价率/追击过滤 ──
+  // ── 转债维度：现价/当日涨幅/实时溢价率/分时均价线 VWAP 乖离率与回踩低吸提示 ──
   try {
     const syms = [...new Set(picks.map((p) => p.bondSym).filter(Boolean))];
     const qMap = await sinaQuotesBatch(syms);
@@ -92,13 +127,47 @@ export async function buildCovPicks(state, opts = {}) {
       p.bondPrice = q.price;
       p.bondPct = q.pct;
       p.premium = premiumOf(q.price, p.stockPrice, p.convPrice);
-      // 追击过滤（调研 §2.3/§4）：双高剔除 · 已兑现不追 · 溢价联动弱降分
-      if (q.price >= 130 && p.premium != null && p.premium >= 30) { p.status = '双高剔除'; p.score = 0; }
-      else if (p.bondPct != null && p.bondPct > 8) { p.status = '已兑现·不追'; p.score = Math.max(0, p.score - 30); }
-      else if (p.premium != null && p.premium >= 30) { p.status = '联动弱·溢价高'; p.score = Math.max(0, p.score - 15); }
-      else if (p.premium != null && p.premium < 0) { p.status = '折价强联动'; p.score = Math.min(100, p.score + 10); }
-      else if (p.premium != null && p.premium < 10) { p.status = '低溢价·弹性好'; p.score = Math.min(100, p.score + 8); }
-      else p.status = '可跟踪';
+      // 估算转债日内分时均价线 VWAP（修复原读不存在的 q.amount/q.volume，改用 sinaQuotesBatch 返回的 amountYi/vol）
+      const amtYuan = q.amountYi > 0 ? q.amountYi * 1e8 : 0;
+      const rawVwap = amtYuan > 0 && q.vol > 0 ? amtYuan / q.vol : 0;
+      const vwap = (rawVwap > 50 && rawVwap < 500)
+        ? +rawVwap.toFixed(2)
+        : (q.high > 0 && q.low > 0 ? +((q.high + q.low + q.price * 2) / 4).toFixed(2) : q.price);
+      const vwapBias = vwap > 0 ? +(((q.price - vwap) / vwap) * 100).toFixed(2) : 0;
+      p.bondVwap = vwap;
+      p.vwapBias = vwapBias;
+
+      // 追击过滤与 VWAP 回踩低吸提示（含双低值 + 强赎/妖债过滤）
+      const convVal = p.stockPrice > 0 && p.convPrice > 0 ? +((p.stockPrice / p.convPrice) * 100).toFixed(2) : null;
+      p.convValue = convVal;
+      p.doubleLow = q.price > 0 && p.premium != null ? +(q.price + p.premium).toFixed(1) : null;
+      p.redeemRisk = !!(q.price >= 130 && convVal != null && convVal >= 130);
+
+      if (q.price >= 155) {
+        p.status = '高价妖债·回避'; p.score = 0;
+        p.t0Action = `🚫 债价 ${q.price} 元过高（≥155），回撤风险极大，放弃追高`;
+      } else if (q.price >= 130 && p.premium != null && p.premium >= 25) {
+        p.status = '双高剔除'; p.score = 0;
+        p.t0Action = '🚫 双高转债（价≥130且溢价≥25%），放弃';
+      } else if (p.bondPct != null && p.bondPct > 8) {
+        p.status = '已兑现·不追'; p.score = Math.max(0, p.score - 30);
+        p.t0Action = `⚠️ 转债已大涨 +${p.bondPct}% 透支，严禁追高，仅看回踩均价线 ${vwap} 企稳`;
+      } else if (vwapBias >= 3.2) {
+        p.status = '脉冲偏离·等回踩'; p.score = Math.max(0, p.score - 10);
+        p.t0Action = `⏳ 偏离分时均价线 +${vwapBias}%，勿追脉冲尖顶，等回踩均价线 ${vwap} 附近低吸`;
+      } else if (p.premium != null && p.premium >= 30) {
+        p.status = '联动弱·溢价高'; p.score = Math.max(0, p.score - 15);
+        p.t0Action = `溢价偏高(${p.premium}%)，仅在贴近均价线 ${vwap} 时轻仓套利`;
+      } else if (p.premium != null && p.premium < 0) {
+        p.status = '折价强联动'; p.score = Math.min(100, p.score + 10);
+        p.t0Action = `🎯 折价强弹性 · 贴近均价线 ${vwap}（乖离${vwapBias}%）可低吸，破均价线-1.5%止损`;
+      } else if (p.premium != null && p.premium < 10) {
+        p.status = '低溢价·弹性好'; p.score = Math.min(100, p.score + 8);
+        p.t0Action = `🎯 低溢价 · 分时均价线 ${vwap} 附近低吸（乖离${vwapBias}%），冲高+3~5%分批止盈`;
+      } else {
+        p.status = '可跟踪';
+        p.t0Action = `围绕分时均价线 ${vwap} 低吸高抛，正股若炸板立即离场`;
+      }
     }
     picks.sort((a, b) => b.score - a.score);
   } catch { /* 转债行情失败：保留正股维度并标注 */ }
@@ -119,18 +188,33 @@ export async function buildCovPicks(state, opts = {}) {
   } catch { /* 回测失败不影响页面 */ }
   function now2() { return Date.now(); }
 
+  // 构建正股实时价映射 → 丰富全部转债（溢价率/双低值/强赎预警）+ 独立筛选「双低防守池」
+  const stockPriceMap = new Map();
+  for (const r of state?.marketSweep?.rows || []) {
+    if (r?.code && r.price > 0) stockPriceMap.set(String(r.code), { price: r.price, pct: r.pct ?? null, name: r.name || null });
+  }
+  const allRank = await covAllRank(map, stockPriceMap);
+  const doubleLow = allRank
+    .filter((r) => r.price >= 95 && r.price <= 130 && r.doubleLow != null && r.doubleLow <= 140 && (r.amountYi || 0) >= 0.1 && !r.redeemRisk)
+    .sort((a, b) => a.doubleLow - b.doubleLow)
+    .slice(0, 15);
+  const redeemRiskCount = allRank.filter((r) => r.redeemRisk).length;
+
   return {
     day: state?.tradingDay || null,
     regime: { level, label: env.label || '—' },
     strongDirs,
-    picks: picks.slice(0, 6),
+    picks: picks.filter((p) => p.score > 0).slice(0, 6),
+    doubleLow,
+    doubleLowCount: doubleLow.length,
+    redeemRiskCount,
     total: picks.length,
     backtest,
-    allRank: await covAllRank(map),
-    covAuction: await covAuctionPick3(state).catch(() => null),
+    allRank,
+    covAuction: await covAuctionPick3(state, { readOnly: state?.tick?.phase !== 'auction_end' }).catch(() => null),
     note: picks.length
-      ? `可转债追击：强势方向里「快速涨停(10:00前封板)」的正股 → 推其转债做 T+0（当日可回转）。已附转债现价/当日涨幅/实时溢价率；双高剔除，已兑现>8%标不追。`
-      : `当前无「强势方向 + 快速涨停」且在建表内的正股；可在 covmap.js 加入更多 正股→转债 映射。`,
+      ? `可转债追击：强势方向里「快速涨停(10:00前封板)/冲板半路」的正股 → 推其转债做 T+0；已剔除≥155元妖债与双高转债，并新增「双低防守池（债价≤130+双低≤140+无强赎）」。`
+      : `当前无「强势方向 + 快速涨停」联动标的，可优先关注下方「双低防守池」低吸配置。`,
   };
 }
 
@@ -159,9 +243,10 @@ async function covBackfillAndStats() {
     let dirty = false;
     for (const r of a.rows) {
       // 正股侧：本地历史库（免费、已覆盖）
+      // 2026-11-15 修：history bars 日期是 YYYY-MM-DD、d0 是 YYYYMMDD——串比较 '-'<'1' 永不命中（回填空转）
       if (Number.isFinite(r.price) && r.price > 0 && !Number.isFinite(r.stockGapOpen)) {
         const bars = historyState.bars[r.stockCode] || [];
-        const after = bars.filter((b) => b[0] > d0);
+        const after = bars.filter((b) => String(b[0]).replace(/-/g, '') > d0);
         if (after.length >= 1) {
           r.stockGapOpen = +((after[0][1] / r.price - 1) * 100).toFixed(2);
           r.stockNextHigh = +((after[0][3] / r.price - 1) * 100).toFixed(2); // 次日最高（打板触及率）
@@ -284,10 +369,17 @@ export function covZhaCheck(state) {
 
 // 竞价套利 Top3（auction_end 9:25-9:30 竞价定稿价排序；文件幂等一天一次）
 let covAuctionDay = '';
-export async function covAuctionPick3(state) {
+export async function covAuctionPick3(state, opts = {}) {
   const day = shDay();
   const f = path.join(ARCHIVE_DIR, 'cov-auction-' + day + '.json');
   if (fs.existsSync(f)) return JSON.parse(fs.readFileSync(f, 'utf8'));
+  // 非竞价定稿时段（9:25-9:30）只读历史定稿，绝不拿盘中/昨日数据冒充竞价套利并推 Bark
+  if (opts.readOnly) {
+    try {
+      const latest = fs.readdirSync(ARCHIVE_DIR).filter((x) => /^cov-auction-\d{8}\.json$/.test(x)).sort().at(-1);
+      return latest ? JSON.parse(fs.readFileSync(path.join(ARCHIVE_DIR, latest), 'utf8')) : null;
+    } catch { return null; }
+  }
   const map = await getCovMap();
   const all = await covAllRank(map);
   // 套利口径：温和高开 0.5~8%（排除已疯）+ 成交额 ≥3000万

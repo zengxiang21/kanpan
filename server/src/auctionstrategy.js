@@ -42,7 +42,7 @@ function limitRate(code) { const c = String(code); return (c.startsWith('30') ||
 function barsOf(code) {
   const b = historyState.bars[code];
   if (!b || b.length < 25) return null;
-  const today = new Date().toLocaleDateString('sv-SE', { timeZone: 'Asia/Shanghai' });
+  const today = new Date().toLocaleDateString('sv-SE', { timeZone: 'Asia/Shanghai' }).replace(/-/g, '');
   let rows = b.map((x) => ({ d: String(x[0]).replace(/-/g, ''), o: +x[1], c: +x[2], h: +x[3], l: +x[4], v: +x[5] }));
   if (rows.length && rows[rows.length - 1].d === today) rows = rows.slice(0, -1);
   return rows.length >= 22 ? rows : null;
@@ -155,8 +155,9 @@ export function buildAuctionStrategies(state, auction) {
     }
     qiangchou = qiangchou.filter((s) => bestOfDir.get(s.direction || '其他').code === s.code);
   }
-  qiangchou = gateRows(qiangchou).safe;   // 避雷：ST/退市/业绩暴雷/新闻严重风险 直接出局
-  qiangchou.sort((a, b) => (b.amountYi ?? 0) - (a.amountYi ?? 0)).slice(0, 6);
+  const qcGated = gateRows(qiangchou);
+  qiangchou = qcGated.safe.concat(qcGated.warned);   // 避雷：仅剔除 pass，保留 warn（只提示不出局）
+  qiangchou = qiangchou.sort((a, b) => (b.amountYi ?? 0) - (a.amountYi ?? 0)).slice(0, 6);
 
   // ============ 2) 弱转强 ============
   // 昨日烂板/炸板（zb池）或断板（prevZt 未一字），竞价高开>=2% 且带量>=1%
@@ -196,7 +197,8 @@ export function buildAuctionStrategies(state, auction) {
       return { ...stockOf(r, { kind, reasons }), ...m, veto: v, dirBonus: bonus, daysSinceZT: days };
     })
     .sort((a, b) => (b.volPct ?? 0) - (a.volPct ?? 0));
-  ruanzhuanqiang = gateRows(ruanzhuanqiang).safe;   // 避雷
+  const rzGated = gateRows(ruanzhuanqiang);
+  ruanzhuanqiang = rzGated.safe.concat(rzGated.warned);   // 避雷：仅剔除 pass，保留 warn
   ruanzhuanqiang = ruanzhuanqiang.slice(0, 6);
 
   // ============ 3) 一字防坑 ============

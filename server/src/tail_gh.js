@@ -7,6 +7,7 @@ import { historyState } from './history.js';
 import { getMinute } from './em.js';
 import { buildDecision } from './decision.js';
 import { buildVolRatioMap, volMetricOf } from './volmetrics.js';
+import { riskOf } from './riskgate.js';
 
 function limitRate(code) { const c = String(code); return (c.startsWith('30') || c.startsWith('68')) ? 0.2 : 0.1; }
 function hasZTGene(code, bars) { // 近20日有涨停记录
@@ -30,7 +31,7 @@ export async function buildTailGh(state) {
     r.turnover >= 5 && r.turnover <= 10 &&
     r.floatCap >= 30e8 && r.floatCap <= 300e8 &&
     r.amount >= 3000e4 &&
-    !r.isST && !String(r.code).startsWith('8') && !String(r.code).startsWith('4') &&
+    !r.isST && !riskOf(r).pass && !/^(4|8|92)/.test(String(r.code)) &&
     r.price >= (r.open || r.prevClose || r.price) * 0.999 &&
     (!r.high || r.price >= r.high * 0.985) && // 贴近日内高点（买盘占优，排除冲高回落）
     hasZTGene(r.code, historyState.bars[r.code])

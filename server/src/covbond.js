@@ -49,16 +49,24 @@ export function bondSymOf(code) {
   return (/^11/.test(code) ? 'sh' : 'sz') + code;
 }
 
-// 全部转债涨幅榜（sina 批量行情，30s 缓存；covmap 全量 310 只 → 每片 80 只 × 4 请求）
-let allCache = { at: 0, rows: [] };
-export async function covAllRank(covmap) {
-  if (allCache.rows.length && Date.now() - allCache.at < 30_000) return allCache.rows;
+// 全部转债涨幅榜（sina 批量行情，30s 缓存；附带转股价值/实时溢价率/双低值/强赎预警）
+let allCache = { at: 0, hasStock: false, rows: [] };
+export async function covAllRank(covmap, stockPriceMap = null) {
+  const hasStock = !!(stockPriceMap && stockPriceMap.size > 50);
+  if (allCache.rows.length && Date.now() - allCache.at < 30_000 && (!hasStock || allCache.hasStock)) {
+    return allCache.rows;
+  }
   const syms = [];
-  const meta = new Map(); // bondCode → { name, stockCode, scale }
+  const meta = new Map(); // bondCode → { name, stockCode, convPrice, scale }
   for (const [stockCode, v] of Object.entries(covmap || {})) {
     if (!v.code) continue;
     syms.push(bondSymOf(v.code));
-    meta.set(v.code, { name: v.bond, stockCode, scale: v.scale ?? null });
+    meta.set(v.code, {
+      name: v.bond,
+      stockCode,
+      convPrice: v.convPrice ?? null,
+      scale: v.scale ?? null,
+    });
   }
   const rows = [];
   for (let i = 0; i < syms.length; i += 80) {
@@ -66,11 +74,34 @@ export async function covAllRank(covmap) {
       const qm = await sinaQuotesBatch(syms.slice(i, i + 80));
       for (const [code, q] of qm) {
         const m = meta.get(code) || {};
-        rows.push({ code, name: m.name || code, price: q.price, pct: q.pct, amountYi: q.amountYi, stockCode: m.stockCode || null, scale: m.scale ?? null });
+        const st = m.stockCode && stockPriceMap ? stockPriceMap.get(String(m.stockCode)) : null;
+        const stockPrice = st?.price > 0 ? st.price : null;
+        const convPrice = m.convPrice > 0 ? m.convPrice : null;
+        const convValue = stockPrice && convPrice ? +((stockPrice / convPrice) * 100).toFixed(2) : null;
+        const premium = premiumOf(q.price, stockPrice, convPrice);
+        const doubleLow = q.price > 0 && premium != null ? +(q.price + premium).toFixed(1) : null;
+        const redeemRisk = !!(q.price >= 130 && convValue != null && convValue >= 130);
+        rows.push({
+          code,
+          name: m.name || code,
+          price: q.price,
+          pct: q.pct,
+          amountYi: q.amountYi,
+          stockCode: m.stockCode || null,
+          stockName: st?.name || null,
+          stockPrice,
+          stockPct: st?.pct ?? null,
+          convPrice,
+          convValue,
+          premium,
+          doubleLow,
+          redeemRisk,
+          scale: m.scale ?? null,
+        });
       }
     } catch { /* 分片失败跳过 */ }
   }
-  rows.sort((a, b) => b.pct - a.pct);
-  if (rows.length > 100) allCache = { at: Date.now(), rows };
+  rows.sort((a, b) => (b.pct ?? -99) - (a.pct ?? -99));
+  if (rows.length > 100) allCache = { at: Date.now(), hasStock, rows };
   return rows;
 }

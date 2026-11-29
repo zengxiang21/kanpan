@@ -1,9 +1,10 @@
+// 涨停天梯 v2：合并龙头分层（总龙头/龙二/分支/断板预警），精简卡片徽章密度，首板超长折叠展开
 import { useEffect, useMemo, useState } from 'react';
 import { fmtPrice, fmtPct, pctCls, fmtAmount, fmtCap } from '../lib/format.js';
 import { api, CLOUD } from '../lib/api.js';
 import { devTag, ydTitle } from '../lib/yidong.js';
+import LeadersPage from './LeadersPage.jsx';
 
-// 板块属性：超短线关键标签（20cm/10cm 涨跌幅与打法不同）
 function boardAttr(code) {
   const c = String(code);
   if (/^30/.test(c)) return '创业板';
@@ -12,21 +13,21 @@ function boardAttr(code) {
   return '主板';
 }
 
-// 连板晋级打分：封板越早/封单封流比越大/未炸板/换手适中/流通适中/有题材 → 越可能晋级下一板
 function sealMinOf(firstSeal) {
   if (!firstSeal) return null;
   const [h, m] = String(firstSeal).split(':').map(Number);
   return h * 60 + (m || 0);
 }
+
 function promoteScore(s) {
   let score = 40;
   const sm = sealMinOf(s.firstSeal);
   if (sm != null) {
-    if (sm <= 9 * 60 + 40) score += 22;
-    else if (sm <= 10 * 60) score += 15;
-    else if (sm <= 10 * 60 + 30) score += 8;
-    else if (sm <= 13 * 60) score += 3;
-    else score -= 8; // 尾盘烂板
+    if (sm <= 580) score += 22;
+    else if (sm <= 600) score += 15;
+    else if (sm <= 630) score += 8;
+    else if (sm <= 780) score += 3;
+    else score -= 8;
   }
   if (s.sealFund && s.floatCap) {
     const r = (s.sealFund / s.floatCap) * 100;
@@ -52,15 +53,12 @@ function promoteScore(s) {
 function PoolTable({ rows, onWatch, watchCodes, onOpenStock, lhb }) {
   const sorted = useMemo(
     () => [...rows].sort((a, b) => (b.lianban || 1) - (a.lianban || 1) || String(a.firstSeal).localeCompare(String(b.firstSeal))),
-    [rows]
+    [rows],
   );
   return (
-    <table className="tbl">
+    <table className="tbl compact">
       <thead>
-        <tr>
-          <th>连板</th><th>名称</th><th>现价</th><th>涨幅</th><th>封单</th>
-          <th>首封</th><th>炸板次数</th><th>行业</th><th>流通市值</th><th></th>
-        </tr>
+        <tr><th>连板</th><th>名称</th><th>现价</th><th>涨幅</th><th>封单</th><th>首封</th><th>炸板</th><th>行业</th><th>流通</th><th></th></tr>
       </thead>
       <tbody>
         {sorted.map((s) => (
@@ -72,15 +70,9 @@ function PoolTable({ rows, onWatch, watchCodes, onOpenStock, lhb }) {
             <td>{fmtAmount(s.sealFund)}</td>
             <td>{s.firstSeal || '-'}</td>
             <td className={s.zhaCount > 0 ? 'warn' : ''}>{s.zhaCount}</td>
-            <td>{s.industry}</td>
-            <td>{fmtCap(s.floatCap)}</td>
-            <td>
-              {watchCodes.has(s.code) ? (
-                <span className="watched">已加自选</span>
-              ) : (
-                <button className="mini" onClick={() => onWatch(s.code, s.name)}>+自选</button>
-              )}
-            </td>
+            <td className="muted">{s.industry}</td>
+            <td className="muted">{fmtCap(s.floatCap)}</td>
+            <td>{watchCodes.has(s.code) ? <span className="watched">已加</span> : <button className="mini" onClick={() => onWatch(s.code, s.name)}>+自选</button>}</td>
           </tr>
         ))}
       </tbody>
@@ -88,52 +80,78 @@ function PoolTable({ rows, onWatch, watchCodes, onOpenStock, lhb }) {
   );
 }
 
+function StockChip({ s, h, lhb, top2set, yd, dv, onOpenStock }) {
+  // 只显示 1 个最高优先级异动提醒（避免双 ⚠ 徽章挤爆卡片）
+  const warnBadge = dv || yd;
+  const rank = top2set.get(s.code);
+  const subInfo = [
+    s.firstSeal ? `首${s.firstSeal}` : null,
+    s.sealFund ? `封${fmtAmount(s.sealFund)}` : null,
+    s.zhaCount > 0 ? `炸${s.zhaCount}` : null,
+  ].filter(Boolean).join(' · ');
+  const themeLabel = s.themes?.[0] || (s.kplReason ? s.kplReason.slice(0, 10) : s.industry || '');
+  return (
+    <button
+      className="stock-chip"
+      title={`${s.code} · ${boardAttr(s.code)} · ${s.industry || ''} · 流通 ${fmtCap(s.floatCap)} · 封单 ${fmtAmount(s.sealFund)} · 首封 ${s.firstSeal || '-'} · 炸${s.zhaCount}次${s.kplReason ? ` · ${s.kplReason}` : ''}`}
+      onClick={() => onOpenStock(s.code, s.name)}
+    >
+      <div className="v2-chip-top">
+        <b>{s.name}{lhb.has(s.code) ? '🐉' : ''}</b>
+        <span className={`bold ${pctCls(s.pct)}`} style={{ fontSize: 12 }}>{fmtPct(s.pct)}</span>
+      </div>
+      <div className="v2-chip-tags">
+        <span className={`db-badge ${h >= 3 ? 'db-high' : ''}`}>{s.daysBoards || `${h}板`}</span>
+        {rank && <em className="db-promo" title={`晋级分 ${rank.score}`}>🥇晋{rank.rank}</em>}
+        {s.popRank != null && s.popRank <= 30 && <em className="yd-badge yd-warn" style={{ fontSize: 9 }}>🔥{Math.round(s.popRank)}</em>}
+        {warnBadge && <em className={`yd-badge ${warnBadge.cls}`} title={dv ? ydTitle(s) : warnBadge.text}>⚠{warnBadge.text}</em>}
+      </div>
+      <small className="chip-line2">{subInfo || s.code}</small>
+      {themeLabel && <small className="theme-tag">{themeLabel}</small>}
+    </button>
+  );
+}
+
 export default function ZtPool({ tick, pools, onWatch, onOpenStock }) {
   const [hotMoney, setHotMoney] = useState(null);
   const [seatStats, setSeatStats] = useState(null);
-  useEffect(() => {
-    const load = () => api('hotmoney').then((d) => d && !d.error && setHotMoney(d)).catch(() => {});
-    const loadStats = () => api('seats/stats').then((d) => d && !d.error && setSeatStats(d)).catch(() => {});
-    load();
-    loadStats();
-    if (CLOUD) return;
-    const t = setInterval(load, 15 * 60_000);
-    const t2 = setInterval(loadStats, 15 * 60_000);
-    return () => { clearInterval(t); clearInterval(t2); };
-  }, []);
+  const [popRank, setPopRank] = useState(null);
+  const [leaders, setLeaders] = useState(null);
   const [q, setQ] = useState('');
   const [view, setView] = useState('ladder');
   const [lhb, setLhb] = useState(new Set());
-  const [ban, setBan] = useState(null); // 合并的打板监控（触板/高危，高频条）
-  const [fBoard, setFBoard] = useState(''); // 板块属性过滤
-  const [collapsed, setCollapsed] = useState({}); // 层折叠状态
-  const [viewMode, setViewMode] = useState('height'); // 天梯形态：height=按高度 / theme=按题材（题材内按高度）
+  const [ban, setBan] = useState(null);
+  const [fBoard, setFBoard] = useState('');
+  const [collapsed, setCollapsed] = useState({});
+  const [expandFirst, setExpandFirst] = useState(false);
+  const [viewMode, setViewMode] = useState('height');
   const [histDate, setHistDate] = useState('');
   const [histData, setHistData] = useState(null);
-  const [histLoading, setHistLoading] = useState(false);
   const watchCodes = useMemo(() => new Set(), []);
-  // 龙虎榜标记（🐉）
+
   useEffect(() => {
+    const loadHm = () => api('hotmoney').then((d) => d && !d.error && setHotMoney(d)).catch(() => {});
+    const loadSt = () => api('seats/stats').then((d) => d && !d.error && setSeatStats(d)).catch(() => {});
+    const loadPop = () => api('poprank').then((d) => d && !d.error && setPopRank(d)).catch(() => {});
+    const loadLeaders = () => api('leaders').then((d) => d && !d.error && setLeaders(d)).catch(() => {});
+    loadHm(); loadSt(); loadPop(); loadLeaders();
     fetch('/api/lhb').then((r) => r.json()).then((d) => setLhb(new Set(d.codes || []))).catch(() => {});
-  }, []);
-  // 打板监控高频条
-  useEffect(() => {
     if (CLOUD) return;
-    const load = () => api('ban').then((d) => d && !d.error && setBan(d)).catch(() => {});
-    load();
-    const t = setInterval(load, 15_000);
-    return () => clearInterval(t);
+    const t1 = setInterval(() => { loadHm(); loadSt(); }, 15 * 60_000);
+    const t2 = setInterval(loadPop, 120_000);
+    const loadBan = () => api('ban').then((d) => d && !d.error && setBan(d)).catch(() => {});
+    loadBan();
+    const t3 = setInterval(loadBan, 15_000);
+    const t4 = setInterval(loadLeaders, 60_000);
+    return () => { clearInterval(t1); clearInterval(t2); clearInterval(t3); clearInterval(t4); };
   }, []);
 
-  // 历史梯队回看：任意日期按需从东财回溯（服务端缓存），可看很久的历史
   const pickHist = (d) => {
     setHistDate(d);
     if (!d) { setHistData(null); return; }
-    setHistLoading(true);
-    api('ztpool?date=' + d.replace(/-/g, '')).then((x) => setHistData(x && x.zt ? x : null)).catch(() => setHistData(null)).finally(() => setHistLoading(false));
+    api('ztpool?date=' + d.replace(/-/g, '')).then((x) => setHistData(x && x.zt ? x : null)).catch(() => setHistData(null));
   };
 
-  // 回看模式用存档，实时模式用 pools
   const effZt = histDate && histData ? (histData.zt || []) : (pools?.zt || []);
   const effZb = histDate && histData ? (histData.zb || []) : (pools?.zb || []);
   const prevMap = useMemo(() => new Map((!histDate ? (pools?.prevZt || []) : []).map((z) => [z.code, z.lianban || 1])), [pools, histDate]);
@@ -146,24 +164,17 @@ export default function ZtPool({ tick, pools, onWatch, onOpenStock }) {
     return list.filter((s) => s.name.includes(k) || s.code.includes(k) || (s.industry || '').includes(k));
   }, [effZt, q, fBoard]);
 
-  // 异动倒计时（2026-11-07 用户需求：龙头快到异动提前标注还差几板）：
-  // 交易所口径简化——主板 10日偏离+100% ≈ 8板、创业/科创(20%) ≈ 4板、北交所(30%) ≈ 3板 → 严重异动停牌核查；
-  // 2 连板起即触发「异常波动公告」（龙虎榜+风险提示）。ST 5% 板需 ~15 板，不做倒计时。
   const ydTag = (s, h) => {
     const lb = h || s.lianban || 1;
     const b = boardAttr(s.code);
-    const isST = /ST/i.test(s.name || '');
-    const isKcb = b === '创业板' || b === '科创板' || b === '北交所';
-    const severeN = isKcb ? (b === '北交所' ? 3 : 4) : isST ? 0 : 8;
-    if (!severeN) return lb >= 3 ? { text: '已异动', cls: 'yd-info' } : null;
+    if (/ST/i.test(s.name || '')) return null;
+    const severeN = b === '北交所' ? 3 : (b === '创业板' || b === '科创板') ? 4 : 8;
     const left = severeN - lb;
-    const lead = isKcb ? 2 : 3; // 提前标注的板数窗口
-    if (left <= 0) return { text: '严重异动核查', cls: 'yd-severe' };
-    if (left === 1) return { text: '还差1板核查', cls: 'yd-severe' };
-    if (left <= lead) return { text: `还差${left}板严重异动`, cls: left === 2 ? 'yd-warn' : 'yd-info' };
+    if (left <= 0) return { text: '严重异动', cls: 'yd-severe' };
+    if (left === 1) return { text: '差1板异动', cls: 'yd-severe' };
+    if (left <= 2) return { text: `差${left}板异动`, cls: 'yd-warn' };
     return null;
   };
-  // 异动空间徽标改用共享库 devTag（web/src/lib/yidong.js），此处不再本地定义
 
   const ladder = useMemo(() => {
     const g = new Map();
@@ -174,12 +185,13 @@ export default function ZtPool({ tick, pools, onWatch, onOpenStock }) {
     }
     return [...g.entries()].sort((a, b) => b[0] - a[0]);
   }, [zt]);
+
   const zbList = useMemo(() => effZb.slice().sort((a, b) => (b.zhaCount || 0) - (a.zhaCount || 0)), [effZb]);
   const maxH = ladder.length ? ladder[0][0] : 0;
   const maxCnt = Math.max(1, ...ladder.map(([, ss]) => ss.length));
   const firstN = effZt.filter((x) => (x.lianban || 1) === 1).length;
   const zhaRate = effZt.length + effZb.length > 0 ? Math.round((effZb.length / (effZt.length + effZb.length)) * 100) : null;
-  // 题材形态（2026-11-10 用户：第二种形态按题材分组，题材内按高度排序）
+
   const themeLadder = useMemo(() => {
     const g = new Map();
     for (const s of zt) {
@@ -197,30 +209,74 @@ export default function ZtPool({ tick, pools, onWatch, onOpenStock }) {
 
   return (
     <div className="ztpool">
-      <div className="toolbar" style={{ flexWrap: 'wrap', gap: 6 }}>
-        <span className="badge-zt" title="涨停家数">涨停 {effZt.length}</span>
-        {tick?.dtCount != null && !histDate && <span className="badge-dt" title="跌停家数">跌停 {tick.dtCount}</span>}
-        {zhaRate != null && <span className="muted" style={{ fontSize: 11 }}>炸板率 {zhaRate}%</span>}
-        <span className="hint">最高 {maxH} 板 · 首板 {firstN} 家</span>
+      <div className="toolbar" style={{ flexWrap: 'wrap', gap: 6, marginBottom: 8 }}>
+        <span className="badge-zt">涨停 {effZt.length}</span>
+        {tick?.dtCount != null && !histDate && <span className="badge-dt">跌停 {tick.dtCount}</span>}
+        {zhaRate != null && <span className="muted" style={{ fontSize: 11 }}>炸板 {zhaRate}%</span>}
+        <span className="muted" style={{ fontSize: 11 }}>最高 {maxH}板 · 首板 {firstN}</span>
         <span className="flex-sp" />
-        <input type="date" className="date-select" value={histDate} max={new Date().toLocaleDateString('sv-SE', { timeZone: 'Asia/Shanghai' })} onChange={(e) => pickHist(e.target.value)} title="回看任意历史梯队（东财数据源支持很久）" />
-        <button className={`mini ${view === 'ladder' && viewMode === 'height' ? 'active-mini' : ''}`} onClick={() => { setView('ladder'); setViewMode('height'); }} title="按连板高度分层（经典天梯）">按高度</button>
-        <button className={`mini ${view === 'ladder' && viewMode === 'theme' ? 'active-mini' : ''}`} onClick={() => { setView('ladder'); setViewMode('theme'); }} title="按题材分组，题材内按板数高度降序">按题材</button>
+        {['', '主板', '创业板', '科创板'].map((b) => (
+          <button key={b || 'all'} className={`mini ${fBoard === b ? 'active-mini' : ''}`} onClick={() => setFBoard(b)}>{b || '全部'}</button>
+        ))}
+        <input type="date" className="date-select" value={histDate} max={new Date().toLocaleDateString('sv-SE', { timeZone: 'Asia/Shanghai' })} onChange={(e) => pickHist(e.target.value)} />
+        <button className={`mini ${view === 'ladder' && viewMode === 'height' ? 'active-mini' : ''}`} onClick={() => { setView('ladder'); setViewMode('height'); }}>按高度</button>
+        <button className={`mini ${view === 'ladder' && viewMode === 'theme' ? 'active-mini' : ''}`} onClick={() => { setView('ladder'); setViewMode('theme'); }}>按题材</button>
+        <button className={`mini ${view === 'leaders' ? 'active-mini' : ''}`} onClick={() => setView('leaders')}>
+          👑 龙头分层{leaders?.stats?.chiefBroken ? ' ⚠' : ''}
+        </button>
         <button className={`mini ${view === 'table' ? 'active-mini' : ''}`} onClick={() => setView('table')}>列表</button>
-        <input placeholder="搜索 名称/代码/行业" value={q} onChange={(e) => setQ(e.target.value)} style={{ maxWidth: 150 }} />
+        {view !== 'leaders' && (
+          <input placeholder="搜索 名称/代码/行业" value={q} onChange={(e) => setQ(e.target.value)} style={{ maxWidth: 140 }} />
+        )}
       </div>
 
-      {histDate && (
-        <div className="hint" style={{ marginBottom: 8 }}>
-          📅 回看 {histDate} 的梯队存档（收盘口径）· <button className="link-btn" onClick={() => pickHist('')}>返回实时</button>
+      {!histDate && view !== 'leaders' && leaders?.stats && (
+        <div
+          className="v2-strip"
+          style={{
+            marginBottom: 8,
+            flexWrap: 'wrap',
+            gap: 8,
+            borderColor: leaders.stats.chiefBroken ? 'var(--down)' : undefined,
+          }}
+        >
+          {leaders.stats.chiefBroken ? (
+            <span className="down"><b>⚠ 总龙头断板</b>（昨 {leaders.prevMaxLianban} 板未晋级）</span>
+          ) : (
+            <span>
+              👑 总龙头：
+              {(leaders.chief || []).slice(0, 2).map((c, i) => (
+                <span key={c.code}>
+                  {i > 0 && ' · '}
+                  <button className="name-link bold" style={{ background: 'none', border: 0, padding: 0, cursor: 'pointer', color: 'inherit' }} onClick={() => onOpenStock?.(c.code, c.name)}>
+                    {c.name}
+                  </button>
+                  <small className="muted">({c.lianban}板)</small>
+                </span>
+              ))}
+              {!(leaders.chief || []).length && <span className="muted">暂无</span>}
+            </span>
+          )}
+          {leaders.stats.kawci && <span>卡位龙：<b>{leaders.stats.kawci}</b></span>}
+          {leaders.stats.droppedCount > 0 && (
+            <span className="muted">断板掉出 <b className={leaders.stats.chiefBroken ? 'down' : ''}>{leaders.stats.droppedCount}</b> 只</span>
+          )}
+          <span className="flex-sp" />
+          <button className="mini" onClick={() => setView('leaders')}>查看分层明细 →</button>
         </div>
       )}
 
-      {/* 梯队分布条：每档家数一目了然，点击跳层 */}
-      {ladder.length > 0 && (
+      {histDate && view !== 'leaders' && (
+        <div className="v2-strip" style={{ marginBottom: 8 }}>
+          <span>📅 历史回看 {histDate}</span>
+          <button className="mini" onClick={() => pickHist('')}>返回实时</button>
+        </div>
+      )}
+
+      {view !== 'leaders' && ladder.length > 0 && (
         <div className="ladder-dist">
           {ladder.map(([h, ss]) => (
-            <button key={h} className="dist-item" onClick={() => { const el = document.getElementById('tianti-' + h); el && el.scrollIntoView({ block: 'start', behavior: 'smooth' }); }} title={'跳到 ' + h + ' 板层'}>
+            <button key={h} className="dist-item" onClick={() => document.getElementById('tianti-' + h)?.scrollIntoView({ block: 'start', behavior: 'smooth' })}>
               <span className="dist-k">{h}板 <b>{ss.length}</b></span>
               <span className="dist-bar"><span style={{ width: Math.round((ss.length / maxCnt) * 100) + '%' }} /></span>
             </button>
@@ -228,208 +284,165 @@ export default function ZtPool({ tick, pools, onWatch, onOpenStock }) {
         </div>
       )}
 
-      {/* 合并的打板监控高频条：触板 + 炸板高危（与打板监控页/左下浮窗同源） */}
-      {(ban?.approaching?.length > 0 || ban?.risk?.length > 0 || ban?.changes?.sealDrop?.length > 0) && (
-        <div className="panel" style={{ marginBottom: 10, padding: '8px 12px' }}>
+      {view !== 'leaders' && (ban?.approaching?.length > 0 || ban?.risk?.length > 0 || ban?.changes?.sealDrop?.length > 0) && (
+        <div className="panel" style={{ marginBottom: 10, padding: '8px 10px' }}>
           {ban?.changes?.sealDrop?.length > 0 && (
-            <div className="ban-chg-row warn" style={{ marginBottom: 6 }}>
-              ⚠ 封单骤减：
-              {ban.changes.sealDrop.map((x) => (
-                <button key={x.code} className="ban-chip" onClick={() => onOpenStock(x.code, x.name)}>{x.name} -{x.dropPct}%</button>
-              ))}
+            <div className="ban-chg-row warn" style={{ marginBottom: 4 }}>
+              ⚠ 封单骤减：{ban.changes.sealDrop.map((x) => <button key={x.code} className="ban-chip" onClick={() => onOpenStock(x.code, x.name)}>{x.name} -{x.dropPct}%</button>)}
             </div>
           )}
           <div className="ban-chg-row up">
-            <span style={{ minWidth: 76 }}>触板 {ban?.approaching?.length || 0} 只</span>
+            <span style={{ minWidth: 66 }}>触板 {ban?.approaching?.length || 0}</span>
             {(ban?.approaching || []).slice(0, 8).map((x) => (
-              <button key={x.code} className="ban-chip up" onClick={() => onOpenStock(x.code, x.name)} title="逼近涨停未板 · 点击看 K 线">
-                {x.name} <b>{x.pct}%</b>
-              </button>
+              <button key={x.code} className="ban-chip up" onClick={() => onOpenStock(x.code, x.name)}>{x.name} <b>{x.pct}%</b></button>
             ))}
-            {!ban?.approaching?.length && <span className="muted">暂无</span>}
           </div>
-          <div className="ban-chg-row down" style={{ marginTop: 5 }}>
-            <span style={{ minWidth: 76 }}>高危 {ban?.risk?.length || 0} 只</span>
-            {(ban?.risk || []).slice(0, 8).map((x) => (
-              <button key={x.code} className="ban-chip down" onClick={() => onOpenStock(x.code, x.name)} title="炸板池 · 点击看 K 线">
-                {x.name} 炸{x.zhaCount}次
-              </button>
-            ))}
-            {!ban?.risk?.length && <span className="muted">暂无炸板</span>}
-          </div>
+          {ban?.risk?.length > 0 && (
+            <div className="ban-chg-row down" style={{ marginTop: 4 }}>
+              <span style={{ minWidth: 66 }}>炸板 {ban.risk.length}</span>
+              {ban.risk.slice(0, 8).map((x) => (
+                <button key={x.code} className="ban-chip down" onClick={() => onOpenStock(x.code, x.name)}>{x.name} 炸{x.zhaCount}</button>
+              ))}
+            </div>
+          )}
         </div>
       )}
 
       {view === 'ladder' && (
         <div className="tianti">
           {viewMode === 'height' && ladder.map(([h, stocks]) => {
-            // 断层：上一高度没有票（如 5板→3板，缺4板）
             const gap = h > 1 && !ladder.some(([hh]) => hh === h - 1) ? h - 1 : null;
-            // 晋级率：jinji 里 to===h 的那条（如 2进3 的成功率）
             const jj = (tick?.jinji || []).find((x) => x.to === h);
-            // 平均封流比：封单额/流通市值（>3% 封板结实，<1% 封单虚）
-            const withCap = stocks.filter((x) => x.floatCap > 0);
-            const avgSealFlow = withCap.length
-              ? (withCap.reduce((a2, x) => a2 + (x.sealFund || 0) / x.floatCap, 0) / withCap.length) * 100
-              : null;
-            // 本层晋级家数：昨日连板 < 今日连板
             const promoted = stocks.filter((x) => h > (prevMap.get(x.code) || 1)).length;
             const isCollapsed = collapsed[h];
-            // 每层晋级概率最高 2 只（明日接力参考）
             const top2set = new Map(stocks.map((s) => ({ s, sc: promoteScore(s) })).sort((a, b) => b.sc - a.sc).slice(0, 2).map((x, i) => [x.s.code, { rank: i + 1, score: x.sc }]));
+            const trimFirst = h === 1 && !expandFirst && stocks.length > 18;
+            const shownStocks = trimFirst ? stocks.slice(0, 18) : stocks;
             return (
               <div className="panel tianti-row" key={h} id={'tianti-' + h}>
-                <div className="tianti-head" style={{ cursor: 'pointer' }} onClick={() => setCollapsed((c) => ({ ...c, [h]: !c[h] }))} title="点击折叠/展开该层">
+                <div className="tianti-head" style={{ cursor: 'pointer' }} onClick={() => setCollapsed((c) => ({ ...c, [h]: !c[h] }))}>
                   <span className={`lb ${h >= 3 ? 'lb-high' : ''}`}>{h}板</span>
-                  <span className="tianti-count">{stocks.length} 只</span>
-                  {promoted > 0 && <span className="up" title="本层今日晋级的家数（昨日连板更低）">晋级 {promoted}</span>}
-                  <span className="tianti-fund">封单合计 {fmtAmount(stocks.reduce((s, x) => s + (x.sealFund || 0), 0))}</span>
-                  {avgSealFlow != null && <span className={avgSealFlow >= 3 ? '' : 'warn'} title="封单额/流通市值，>3% 封板结实">封流比 {avgSealFlow.toFixed(2)}%</span>}
-                  {jj && <span className={jj.rate >= 40 ? 'up' : jj.rate >= 20 ? '' : 'down'} title={`昨日 ${jj.from}进${jj.to} 的成功率`}>{jj.from}进{jj.to}率 {jj.rate}%</span>}
-                  {gap && <span className="tag-hot" title={`缺 ${gap} 板，梯队断层说明中段乏力`}>断层(缺{gap}板)</span>}
-                  {h === maxH && <span className="tag-hot">最高板</span>}
+                  <span className="tianti-count">{stocks.length}只</span>
+                  {promoted > 0 && <span className="up">晋{promoted}</span>}
+                  <span className="tianti-fund">封 {fmtAmount(stocks.reduce((s, x) => s + (x.sealFund || 0), 0))}</span>
+                  {jj && <span className={jj.rate >= 40 ? 'up' : jj.rate >= 20 ? '' : 'down'}>{jj.from}进{jj.to} {jj.rate}%</span>}
+                  {gap && <span className="tag-hot">缺{gap}板</span>}
+                  {h === maxH && <span className="tag-hot">最高</span>}
                   <span className="flex-sp" />
-                  <span className="muted">{isCollapsed ? '▸ 展开层' : '▾ 收起层'}</span>
+                  <span className="muted">{isCollapsed ? '▸' : '▾'}</span>
                 </div>
                 {!isCollapsed && (
-                  <div className="tianti-stocks">
-                    {stocks.map((s) => {
-                      const prevLb = prevMap.get(s.code) || null;
-                      const promo = prevLb != null && h > prevLb;
-                      const yd = ydTag(s, h);
-                      const dv = devTag(s);
-                      return (
-                        <button className="stock-chip" key={s.code} title={`${s.industry || ''} · 流通 ${fmtCap(s.floatCap)} · 封单 ${fmtAmount(s.sealFund)} · 首封 ${s.firstSeal || '-'} · 炸板${s.zhaCount}次 · 点击看详情`} onClick={() => onOpenStock(s.code, s.name)}>
-                          <b>{s.name}{lhb.has(s.code) ? ' 🐉' : ''}</b>
-                          {top2set.has(s.code) && <em className="db-promo" style={{ fontWeight: 800, fontSize: 11 }} title={`本层晋级概率第 ${top2set.get(s.code).rank}（得分 ${top2set.get(s.code).score}）· 明日接力参考`}>🥇晋级{top2set.get(s.code).rank}</em>}
-                          <span className={`db-badge ${h >= 3 ? 'db-high' : ''}`}>{s.daysBoards || (h + '板')}</span>
-                          {yd && <em className={`yd-badge ${yd.cls}`} title="板数倒计时：主板10日偏离+100%≈8板 · 创业/科创≈4板 · 北交所≈3板 触发严重异动停牌核查；2连板起即异常波动公告">⚠{yd.text}</em>}
-                          {dv && <em className={`yd-badge ${dv.cls}`} title={ydTitle(s)}>⚠{dv.text}</em>}
-                          {promo && <em className="db-promo" title={`昨日 ${prevLb} 板 → 今日 ${h} 板`}>↑晋级</em>}
-                          <span className={pctCls(s.pct)} style={{ fontSize: 14, fontWeight: 700 }}>{fmtPct(s.pct)}</span>
-                          <small className="chip-line2">{s.code} · {boardAttr(s.code)} · 封 {fmtAmount(s.sealFund)}</small>
-                          <small className="chip-line2">首封 {s.firstSeal || '-'}{s.zhaCount > 0 ? ` · 炸${s.zhaCount}` : ''}</small>
-                          {s.themes?.length > 0 && <small className="theme-tag" style={{ maxWidth: '100%' }}>{s.themes.join('/')}</small>}
+                  <>
+                    <div className="tianti-stocks">
+                      {shownStocks.map((s) => (
+                        <StockChip key={s.code} s={s} h={h} lhb={lhb} top2set={top2set} yd={ydTag(s, h)} dv={devTag(s)} onOpenStock={onOpenStock} />
+                      ))}
+                    </div>
+                    {h === 1 && stocks.length > 18 && (
+                      <div style={{ marginTop: 8, textAlign: 'center' }}>
+                        <button className="mini" onClick={() => setExpandFirst((v) => !v)}>
+                          {expandFirst ? '▲ 收起首板' : `▼ 展开全部 ${stocks.length} 只首板`}
                         </button>
-                      );
-                    })}
-                  </div>
+                      </div>
+                    )}
+                  </>
                 )}
               </div>
             );
           })}
+
           {viewMode === 'theme' && themeLadder.map((grp) => {
             const isCollapsedT = collapsed[grp.key];
-            // 组内晋级概率最高 2 只（明日接力参考，与高度形态同口径）
             const top2set = new Map(grp.stocks.map((x) => ({ x, sc: promoteScore(x) })).sort((a, b) => b.sc - a.sc).slice(0, 2).map((x, i) => [x.x.code, { rank: i + 1, score: x.sc }]));
             return (
-              <div className="panel tianti-row" key={grp.key} id={'tianti-' + grp.key}>
-                <div className="tianti-head" style={{ cursor: 'pointer' }} onClick={() => setCollapsed((c) => ({ ...c, [grp.key]: !c[grp.key] }))} title="点击折叠/展开该题材">
-                  <span className={`lb ${grp.maxH >= 3 ? 'lb-high' : ''}`} style={{ maxWidth: 140, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>🗂 {grp.theme}</span>
-                  <span className="tianti-count">{grp.stocks.length} 只</span>
-                  <span className={`lb ${grp.maxH >= 3 ? 'lb-high' : ''}`}>{grp.maxH}板</span>
-                  <span className="tianti-fund">封单合计 {fmtAmount(grp.stocks.reduce((acc, x) => acc + (x.sealFund || 0), 0))}</span>
-                  {grp.key === themeLadder[0]?.key && grp.maxH === maxH && <span className="tag-hot">最强题材</span>}
+              <div className="panel tianti-row" key={grp.key}>
+                <div className="tianti-head" style={{ cursor: 'pointer' }} onClick={() => setCollapsed((c) => ({ ...c, [grp.key]: !c[grp.key] }))}>
+                  <span className={`lb ${grp.maxH >= 3 ? 'lb-high' : ''}`}>🗂 {grp.theme}</span>
+                  <span className="tianti-count">{grp.stocks.length}只 · 最高{grp.maxH}板</span>
+                  <span className="tianti-fund">封 {fmtAmount(grp.stocks.reduce((a, x) => a + (x.sealFund || 0), 0))}</span>
                   <span className="flex-sp" />
-                  <span className="muted">{isCollapsedT ? '▸ 展开层' : '▾ 收起层'}</span>
+                  <span className="muted">{isCollapsedT ? '▸' : '▾'}</span>
                 </div>
                 {!isCollapsedT && (
                   <div className="tianti-stocks">
                     {grp.stocks.map((s) => {
                       const h = s.lianban || 1;
-                      const prevLb = prevMap.get(s.code) || null;
-                      const promo = prevLb != null && h > prevLb;
-                      const yd = ydTag(s, h);
-                      const dv = devTag(s);
-                      return (
-                        <button className="stock-chip" key={s.code} title={`${s.industry || ''} · 流通 ${fmtCap(s.floatCap)} · 封单 ${fmtAmount(s.sealFund)} · 首封 ${s.firstSeal || '-'} · 炸板${s.zhaCount}次 · 点击看详情`} onClick={() => onOpenStock(s.code, s.name)}>
-                          <b>{s.name}{lhb.has(s.code) ? ' 🐉' : ''}</b>
-                          {top2set.has(s.code) && <em className="db-promo" style={{ fontWeight: 800, fontSize: 11 }} title={`题材内晋级概率第 ${top2set.get(s.code).rank}（得分 ${top2set.get(s.code).score}）`}>🥇晋级{top2set.get(s.code).rank}</em>}
-                          <span className={`db-badge ${h >= 3 ? 'db-high' : ''}`}>{s.daysBoards || (h + '板')}</span>
-                          {yd && <em className={`yd-badge ${yd.cls}`} title="板数倒计时：主板10日偏离+100%≈8板 · 创业/科创≈4板 · 北交所≈3板 触发严重异动停牌核查；2连板起即异常波动公告">⚠{yd.text}</em>}
-                          {dv && <em className={`yd-badge ${dv.cls}`} title={ydTitle(s)}>⚠{dv.text}</em>}
-                          {promo && <em className="db-promo" title={`昨日 ${prevLb} 板 → 今日 ${h} 板`}>↑晋级</em>}
-                          <span className={pctCls(s.pct)} style={{ fontSize: 14, fontWeight: 700 }}>{fmtPct(s.pct)}</span>
-                          <small className="chip-line2">{s.code} · {boardAttr(s.code)} · 封 {fmtAmount(s.sealFund)}</small>
-                          <small className="chip-line2">首封 {s.firstSeal || '-'}{s.zhaCount > 0 ? ` · 炸${s.zhaCount}` : ''}</small>
-                        </button>
-                      );
+                      return <StockChip key={s.code} s={s} h={h} lhb={lhb} top2set={top2set} yd={ydTag(s, h)} dv={devTag(s)} onOpenStock={onOpenStock} />;
                     })}
                   </div>
                 )}
               </div>
             );
           })}
+
           {zbList.length > 0 && (
-            <div className="panel tianti-row">
-              <div className="tianti-head">
-                <span className="lb">炸板池</span>
-                <span className="tianti-count">{zbList.length} 只</span>
-                <span className="muted" style={{ fontSize: 11 }}>封板失败回落的票：次日弱转强=机会，弱势阴跌=放弃</span>
+            <details className="panel v2-fold" open={zbList.length <= 12}>
+              <summary>炸板池（{zbList.length} 只 · 封板失败回落）</summary>
+              <div className="tianti-stocks" style={{ marginTop: 8 }}>
+                {zbList.map((s) => (
+                  <button className="stock-chip zb-chip" key={s.code} onClick={() => onOpenStock(s.code, s.name)}>
+                    <div className="v2-chip-top"><b>{s.name}</b><span className={pctCls(s.pct)}>{fmtPct(s.pct)}</span></div>
+                    <small className="chip-line2">炸{s.zhaCount || 1}次 · {s.industry || '-'}</small>
+                  </button>
+                ))}
               </div>
-              <div className="tianti-stocks">
-                {zbList.map((s) => {
-                  const dv = devTag(s);
-                  return (
-                    <button className="stock-chip zb-chip" key={s.code} title={`${s.industry || ''} · 点击看详情`} onClick={() => onOpenStock(s.code, s.name)}>
-                      <b>{s.name}</b>
-                      <span className={pctCls(s.pct)}>{fmtPct(s.pct)}</span>
-                      {dv && <em className={`yd-badge ${dv.cls}`} title="10日累计涨幅实算：≥100% 触发严重异动停牌核查">⚠{dv.text}</em>}
-                      <small className="chip-line2">炸{s.zhaCount || 1} 次 · {s.industry || '-'}</small>
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
+            </details>
           )}
-          {ladder.length === 0 && <div className="empty">暂无涨停数据{histDate ? '（该日无存档）' : ''}</div>}
+          {ladder.length === 0 && <div className="empty">暂无涨停数据</div>}
         </div>
       )}
 
+      {view === 'leaders' && <LeadersPage embedded prefetched={leaders} onOpenStock={onOpenStock} />}
+
       {view === 'table' && <PoolTable rows={zt} onWatch={onWatch} watchCodes={watchCodes} onOpenStock={onOpenStock} lhb={lhb} />}
 
-      <details>
-        <summary>策略回测 · 打板/低吸/半路的历史胜率（本地 K 线重放）</summary>
-        <div className="hint">与「形态选股」页共用回测引擎；此处只保留涨停池相关口径。</div>
+      {/* 辅助参考收纳到底部折叠抽屉 */}
+      <details className="panel v2-fold" style={{ marginTop: 10 }}>
+        <summary>🔥 股吧人气榜 Top10（连板看人气）</summary>
+        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginTop: 8 }}>
+          {(popRank?.rows || []).slice(0, 10).map((r) => (
+            <button
+              key={r.code}
+              className="stock-chip"
+              style={{ padding: '6px 10px', minWidth: 118, textAlign: 'left' }}
+              onClick={() => onOpenStock?.(r.code, r.name || r.code)}
+            >
+              <div className="v2-chip-top" style={{ gap: 6 }}>
+                <span className="muted" style={{ fontSize: 11, fontWeight: 700 }}>#{r.rk}</span>
+                <b>{r.name || r.code}</b>
+                {r.pct != null && <span className={pctCls(r.pct)} style={{ marginLeft: 'auto', fontSize: 11 }}>{fmtPct(r.pct)}</span>}
+              </div>
+              <small className="chip-line2 muted">{r.code}</small>
+            </button>
+          ))}
+          {!popRank && <div className="empty">人气数据加载中…</div>}
+        </div>
       </details>
 
-      {/* 游资席位榜：东财营业部近一月净买入 TOP（知名席位人工整理，仅供参考） */}
-      <details>
-        <summary>游资席位榜{hotMoney ? '（' + hotMoney.cycleName + '净买入 TOP）' : ''}</summary>
-        {hotMoney && hotMoney.seats?.length > 0 ? (
-          <table className="tbl">
-            <thead><tr><th>营业部</th><th>净买入</th><th>上榜次数</th><th>次日均收益</th><th>胜率</th><th>主买股票</th></tr></thead>
-            <tbody>
-              {hotMoney.seats.slice(0, 15).map((g, i) => {
-                const st = seatStats?.seats?.find((x) => x.seat === g.seat);
-                return (
-                  <tr key={g.seat + i}>
-                    <td className="name">
-                      {g.known ? <span className="tag-hot" style={{ marginRight: 4 }}>{g.known}</span> : null}
-                      {g.seat}
-                      {g.style && <small className="muted"> {g.style}</small>}
-                    </td>
-                    <td className="up bold">{g.netBuy} 亿</td>
-                    <td>{g.onListTimes}</td>
-                    <td className={st ? (st.avgRet > 0 ? 'up bold' : 'down bold') : 'muted'} title={st ? st.buys + ' 次新买入样本' : '样本积累中'}>
-                      {st ? (st.avgRet > 0 ? '+' : '') + st.avgRet + '%' : '-'}
-                    </td>
-                    <td className={st ? (st.winRate >= 50 ? 'up' : 'down') : 'muted'}>{st ? st.winRate + '%' : '-'}</td>
-                    <td style={{ fontSize: 11 }}>{g.stocks.map((s) => s.name).join(' · ')}</td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
-        ) : (
-          <div className="empty">席位数据加载中（东财营业部统计，15 分钟缓存）</div>
-        )}
-        {seatStats?.overall && (
-          <div className="hint">
-            接力战绩（近一月口径差分）：{seatStats.overall.events} 次新买入 · 次日均收益 <span className={seatStats.overall.avgRet > 0 ? 'up' : 'down'}>{seatStats.overall.avgRet > 0 ? '+' : ''}{seatStats.overall.avgRet}%</span> · 胜率 {seatStats.overall.winRate}%（{seatStats.overall.snapDays} 个快照日）
-          </div>
-        )}
-        <div className="hint">净买入 = 买入额 − 卖出额（龙虎榜营业部口径）。知名席位名单为人工整理，风格会随时间变化；接力胜率从接入日起积累，样本少时别当真，仅供参考，不构成推荐。</div>
+      <details className="panel v2-fold" style={{ marginTop: 8 }}>
+        <summary>🐉 游资席位榜{hotMoney ? `（${hotMoney.cycleName}净买 TOP）` : ''}</summary>
+        <div style={{ marginTop: 8 }}>
+          {hotMoney?.seats?.length > 0 ? (
+            <table className="tbl compact">
+              <thead><tr><th>营业部</th><th>净买</th><th>次数</th><th>次日均收</th><th>胜率</th><th>主买</th></tr></thead>
+              <tbody>
+                {hotMoney.seats.slice(0, 15).map((g, i) => {
+                  const st = seatStats?.seats?.find((x) => x.seat === g.seat);
+                  return (
+                    <tr key={g.seat + i}>
+                      <td className="name">{g.known ? <span className="tag-hot" style={{ marginRight: 4 }}>{g.known}</span> : null}{g.seat}</td>
+                      <td className="up bold">{g.netBuy}亿</td>
+                      <td>{g.onListTimes}</td>
+                      <td className={st ? (st.avgRet > 0 ? 'up bold' : 'down bold') : 'muted'}>{st ? `${st.avgRet > 0 ? '+' : ''}${st.avgRet}%` : '-'}</td>
+                      <td className={st ? (st.winRate >= 50 ? 'up' : 'down') : 'muted'}>{st ? `${st.winRate}%` : '-'}</td>
+                      <td style={{ fontSize: 11 }}>{g.stocks.map((s) => s.name).join(' · ')}</td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          ) : <div className="empty">席位数据加载中…</div>}
+        </div>
       </details>
     </div>
   );

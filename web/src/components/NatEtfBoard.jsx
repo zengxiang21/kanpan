@@ -1,6 +1,6 @@
 // 国家队ETF持仓看板（2026-11-07 完整重写：ECharts 专业图表 + 协同出击/强度指数/逐日明细）
 import { useEffect, useRef, useState } from 'react';
-import * as echarts from 'echarts';
+import echarts from '../lib/echarts.js';
 import { fmtPct, fmtAmount } from '../lib/format.js';
 import { api } from '../lib/api.js';
 
@@ -98,6 +98,19 @@ function NetChart({ daily }) {
           const up = v >= 0;
           const st = d.strength || 0;
           const stColor = st >= 80 ? '#ff4713' : st >= 50 ? '#58a6ff' : '#9aa0a6';
+          // 手机窄屏用紧凑气泡（2026-11-13 用户反馈「气泡太大」）：
+          // 全明细版 min-width 158 + 6 行字，在 390px 屏上盖住大半个图。
+          // 紧凑版 = 3 行小字（净额/强度/协同 + Top1 指数），全明细桌面保留。
+          const narrow = (ref.current?.clientWidth || 900) < 420;
+          if (narrow) {
+            const bi1 = Object.entries(d.byIdx || {}).sort((a, b) => Math.abs(b[1]) - Math.abs(a[1])).slice(0, 1);
+            const biHtml = bi1.length ? `<br/><span style="color:#9aa0a6">└ ${bi1.map(([k, x]) => `${k} <b style="color:${x >= 0 ? '#f85151' : '#2ecc8f'}">${x >= 0 ? '+' : ''}${x}亿</b>`).join(' · ')}</span>` : '';
+            return `<div style="font-size:11px;line-height:1.45;white-space:nowrap">`
+              + `<b>${p.name.slice(5)}</b> ${wd(d.date)}`
+              + ` · 净${up ? '申购' : '赎回'} <b style="color:${up ? '#ff4713' : '#00875a'};font-size:13px">${up ? '+' : ''}${v} 亿</b><br/>`
+              + `强度 <b style="color:${stColor}">${sc(d.strength)}</b> · 协同 ${sc(d.synergy)}% · 申购 ${sc(d.subCount)} 只`
+              + biHtml + `</div>`;
+          }
           // 按指数拆分 Top3（今天买的哪个宽基）
           const bi = Object.entries(d.byIdx || {}).sort((a, b) => Math.abs(b[1]) - Math.abs(a[1])).slice(0, 3);
           const biHtml = bi.length ? `<br/><span style="color:#9aa0a6">└ ${bi.map(([k, x]) => `${k} <b style="color:${x >= 0 ? '#f85151' : '#2ecc8f'}">${x >= 0 ? '+' : ''}${x}亿</b>`).join(' · ')}</span>` : '';
@@ -145,48 +158,6 @@ function NetChart({ daily }) {
       <div ref={ref} style={{ width: '100%', height: 220 }} />
     </>
   );
-}
-
-// 每日份额变化 ECharts（亿份；tooltip 交叉引用当日净申购额；120 日窗口）
-function DeltaChart({ delta, daily }) {
-  const ref = useRef(null);
-  const chart = useRef(null);
-  const dataKey = delta.length + '_' + (delta.at(-1)?.date || '');
-  useEffect(() => {
-    if (!ref.current || !delta.length) return;
-    if (!chart.current) chart.current = echarts.init(ref.current);
-    const netMap = new Map((daily || []).map((d) => [d.date, d.netYi]));
-    const rows = delta.slice(-120);
-    const dates = rows.map((d) => d.date.replace(/(\d{4})(\d{2})(\d{2})/, '$1-$2-$3'));
-    const vals = rows.map((d) => d.deltaYi);
-    const sc = (x) => (x == null ? '—' : x);
-    const axDelta = axisDate(ref.current, dates.length);
-    chart.current.setOption({
-      tooltip: {
-        trigger: 'axis', confine: true,
-        formatter: (ps) => {
-          const p = ps[0];
-          const v = p.value;
-          const net = netMap.get(p.name.replace(/-/g, ''));
-          return `<b>${p.name}</b><br/>份额变化：<b style="color:${v >= 0 ? '#f85151' : '#2ecc8f'};font-size:14px">${v >= 0 ? '+' : ''}${v} 亿份</b>`
-            + (net != null ? `<br/><span style="color:#9aa0a6">当日净${net >= 0 ? '申购' : '赎回'} ${net >= 0 ? '+' : ''}${net} 亿</span>` : '');
-        },
-      },
-      grid: { left: 56, right: 12, top: 16, bottom: 24 },
-      xAxis: { type: 'category', data: dates, axisLabel: { fontSize: 10, color: '#8a8a8a', interval: axDelta.interval, ...(axDelta.narrow ? { formatter: (v) => v.slice(5) } : {}) }, axisLine: { lineStyle: { color: '#333' } } },
-      yAxis: { type: 'value', name: '亿份', nameTextStyle: { fontSize: 10, color: '#8a8a8a' }, axisLabel: { fontSize: 10, color: '#8a8a8a' }, splitLine: { lineStyle: { color: '#1a1a2e' } } },
-      series: [{
-        type: 'bar',
-        data: vals.map((v) => ({ value: v, itemStyle: { color: v >= 0 ? 'rgba(248,81,73,.75)' : 'rgba(46,204,143,.7)' } })),
-        barMaxWidth: 8,
-        markLine: { symbol: 'none', silent: true, data: [{ yAxis: 0 }], lineStyle: { color: '#444', width: 1 }, label: { show: false } },
-      }],
-    }, true);
-    const ro = () => chart.current?.resize();
-    window.addEventListener('resize', ro);
-    return () => { window.removeEventListener('resize', ro); };
-  }, [dataKey]); // eslint-disable-line react-hooks/exhaustive-deps
-  return <div ref={ref} style={{ width: '100%', height: 150 }} />;
 }
 
 // 加仓指数 ECharts（首日=100 折线；100 基准虚线；tooltip 交叉引用当日份额变化）
@@ -239,7 +210,7 @@ function MinuteChart({ intra }) {
     if (!ref.current || !intra?.times?.length) return;
     if (!chart.current) chart.current = echarts.init(ref.current);
     const dates = intra.times;
-    const vals = intra.bars.map((v) => +v.toFixed(3));
+    const vals = (intra.bars || []).map((v) => +(Number(v) || 0).toFixed(3));
     const yest = intra.yestBars || null;
     chart.current.setOption({
       tooltip: {
@@ -247,13 +218,13 @@ function MinuteChart({ intra }) {
         formatter: (ps) => {
           const p = ps[0];
           const y = yest ? yest[p.dataIndex] : null;
-          return `<b>${p.name}</b><br/>今日：<b style="color:#f85151">${p.value} 亿份</b>`
-            + (y != null ? `<br/><span style="color:#9aa0a6">昨日同刻 ${y} 亿份</span>` : '');
+          return `<b>${p.name}</b><br/>今日：<b style="color:#f85151">${p.value} 亿元</b>`
+            + (y != null ? `<br/><span style="color:#9aa0a6">昨日同刻 ${y} 亿元</span>` : '');
         },
       },
       grid: { left: 50, right: 12, top: 16, bottom: 24 },
       xAxis: { type: 'category', data: dates, axisLabel: { fontSize: 10, color: '#8a8a8a', interval: Math.floor(dates.length / 6) }, axisLine: { lineStyle: { color: '#333' } } },
-      yAxis: { type: 'value', name: '亿份', nameTextStyle: { fontSize: 10, color: '#8a8a8a' }, axisLabel: { fontSize: 10, color: '#8a8a8a' }, splitLine: { lineStyle: { color: '#1a1a2e' } } },
+      yAxis: { type: 'value', name: '亿元', nameTextStyle: { fontSize: 10, color: '#8a8a8a' }, axisLabel: { fontSize: 10, color: '#8a8a8a' }, splitLine: { lineStyle: { color: '#1a1a2e' } } },
       series: [
         { type: 'bar', data: vals, name: '今日', barMaxWidth: 3, itemStyle: { color: 'rgba(248,81,73,.75)' } },
         ...(yest ? [{ type: 'line', data: yest, name: '昨日', symbol: 'none', lineStyle: { color: '#666', width: 1, type: 'dashed' } }] : []),
@@ -266,12 +237,40 @@ function MinuteChart({ intra }) {
   return <div ref={ref} style={{ width: '100%', height: 140 }} />;
 }
 
-export default function NatEtfBoard() {
+export default function NatEtfBoard({ onOpenStock }) {
   const [data, setData] = useState(null);
   const [err, setErr] = useState(null);
   const ltRef = useRef(null);
   const ltChart = useRef(null);
-  const load = () => Promise.all([api('nationaletf'), api('natflow'), api('natetf-intraday').catch(() => null)]).then(([nat, nf, intra]) => setData({ ...nat, nf, intra })).catch(() => setErr('加载失败，点刷新重试'));
+  // 分步渐进加载：核心份额数据 /api/natflow 到达即秒开首屏，不再被 nationaletf / intraday 任何一路拖死
+  const load = () => {
+    api('natflow').then((nf) => {
+      if (nf?.daily?.length) {
+        setErr(null);
+        setData((prev) => ({ ...(prev || {}), nf }));
+      } else {
+        setData((prev) => {
+          if (!prev?.nf) setErr('国家队核心份额数据暂未就绪，请点下方按钮重试');
+          return prev;
+        });
+      }
+    }).catch(() => {
+      setData((prev) => {
+        if (!prev?.nf) setErr('加载超时或网络波动，请点下方按钮重试');
+        return prev;
+      });
+    });
+    api('nationaletf').then((nat) => {
+      if (nat && typeof nat === 'object') {
+        setData((prev) => ({ ...(prev || {}), ...nat, nf: prev?.nf, intra: prev?.intra }));
+      }
+    }).catch(() => {});
+    api('natetf-intraday').then((intra) => {
+      if (intra && !intra.error) {
+        setData((prev) => ({ ...(prev || {}), intra }));
+      }
+    }).catch(() => {});
+  };
   useEffect(() => { load(); const t = setInterval(load, 60_000); return () => clearInterval(t); }, []);
 
   // 长期持仓规模 ECharts（必须挂在提前 return 之前，保证 hooks 顺序稳定）
@@ -294,21 +293,23 @@ export default function NatEtfBoard() {
     const ro = () => ltChart.current?.resize();
     window.addEventListener('resize', ro);
     return () => { window.removeEventListener('resize', ro); };
-  }, [data?.holdings?.navSeries]);
+  }, [data?.holdings?.navSeries, data?.nf?.holdings?.navSeries]);
 
   // 手机端（≤768px）：外部参考 iframe 改为「新窗口按钮 + 默认折叠的懒加载嵌入」。
   // hook 必须在下方提前 return 之前声明（hooks 顺序纪律）。
-  const [isMobile, setIsMobile] = useState(() => typeof window !== 'undefined' && window.matchMedia('(max-width: 768px)').matches);
-  const [refOpen, setRefOpen] = useState(false);
-  useEffect(() => {
-    const mq = window.matchMedia('(max-width: 768px)');
-    const fn = (e) => setIsMobile(e.matches);
-    if (mq.addEventListener) mq.addEventListener('change', fn); else mq.addListener(fn);
-    return () => { if (mq.removeEventListener) mq.removeEventListener('change', fn); else mq.removeListener(fn); };
-  }, []);
+  const [etfDetailView, setEtfDetailView] = useState('heat'); // 今日申赎明细：热力图（默认）/列表
 
-  if (err) return <div className="natetf"><div className="empty">{err}</div></div>;
-  if (!data) return <div className="natetf"><div className="empty">加载中…</div></div>;
+  if (err && !data?.nf) return (
+    <div className="natetf">
+      <div className="empty">
+        {err}
+        <div style={{ marginTop: 10 }}>
+          <button type="button" className="mini active-mini" onClick={() => { setErr(null); load(); }}>↻ 重新加载</button>
+        </div>
+      </div>
+    </div>
+  );
+  if (!data?.nf) return <div className="natetf"><div className="empty">加载中…</div></div>;
 
   const h = data.nf?.holdings || {};
   const daily = (data.nf?.daily || []).filter((d) => d.mvYi > 0);
@@ -321,6 +322,23 @@ export default function NatEtfBoard() {
   const defcon = lastStr >= 80 ? { text: '国家队活跃', color: 'var(--up)' }
     : lastStr >= 50 ? { text: '正常运转', color: 'var(--accent)' }
     : { text: '低调观望', color: 'var(--muted)' };
+  // 连续申赎方向 streak（2026-11-17 UI 优化：关键结论一眼可见）
+  const streak = (() => {
+    let n = 0;
+    for (let i = daily.length - 1; i >= 0; i--) {
+      const v = daily[i].netYi;
+      if (i === daily.length - 1 && v === 0) break;
+      if (v > 0) { if (n < 0) break; n++; }
+      else if (v < 0) { if (n > 0) break; n--; }
+      else break;
+    }
+    return n; // 正=连续净申购天数，负=连续净赎回天数
+  })();
+  const streakSum = (() => {
+    const n = Math.abs(streak);
+    if (!n) return 0;
+    return +daily.slice(-n).reduce((s, x) => s + x.netYi, 0).toFixed(0);
+  })();
   const verdictTxt = pctOfPeak < 50 ? '低位区域' : pctOfPeak < 75 ? '中位区域' : pctOfPeak < 90 ? '偏高区域' : '高位区域';
   const verdictColor = pctOfPeak < 50 ? 'var(--up)' : pctOfPeak < 75 ? 'var(--accent)' : 'var(--down)';
   // 数据新鲜度：份额数据日距今 ≥3 天视为滞后（长假除外仅提示）
@@ -336,35 +354,58 @@ export default function NatEtfBoard() {
 
   return (
     <div className="natetf">
-      {/* ═══ 外部参考：wj624/national-team-etf-flow（手机=按钮+懒加载折叠；桌面=iframe 嵌入）═══ */}
-      <div className="panel" style={{ marginBottom: 12 }}>
-        <h3>🌐 外部参考 · national-team-etf-flow<span className="page-tag">wj624 开源项目</span>
-          {!isMobile && <a href="https://wj624.github.io/national-team-etf-flow/" target="_blank" rel="noreferrer" style={{ marginLeft: 8, fontSize: 11 }}>在新窗口打开 ↗</a>}
-        </h3>
-        {isMobile ? (
-          <>
-            {/* 手机：外站未适配窄屏（嵌入后内部自带横向滚动、KPI 挤压），iframe 高 640 还霸占整个首屏，
-                把置顶的「每日净申购」顶出视野——改为醒目的新窗口按钮 + 默认折叠的懒加载嵌入。 */}
-            <a href="https://wj624.github.io/national-team-etf-flow/" target="_blank" rel="noreferrer" style={{ display: 'block', textAlign: 'center', padding: '9px 10px', border: '1px solid var(--accent)', borderRadius: 8, color: 'var(--accent)', fontWeight: 600, fontSize: 13, textDecoration: 'none' }}>🔗 在新窗口打开完整看板 ↗</a>
-            <details onToggle={(e) => { if (e.target.open) setRefOpen(true); }} style={{ marginTop: 8 }}>
-              <summary style={{ cursor: 'pointer', fontSize: 12, color: 'var(--muted)', padding: '6px 0' }}>📱 展开内嵌视图（外站未适配手机屏，推荐用上面按钮）</summary>
-              {refOpen && <iframe src="https://wj624.github.io/national-team-etf-flow/" title="national-team-etf-flow" loading="lazy" style={{ width: '100%', height: 520, border: '1px solid var(--border)', borderRadius: 6, background: '#fff' }} />}
-            </details>
-            <div className="hint" style={{ fontSize: 10 }}>对方站点未适配窄屏，嵌入视图内部会出现横向滚动；本站数据与之口径可能不同，以各自页面为准。</div>
-          </>
-        ) : (
-          <>
-            <iframe src="https://wj624.github.io/national-team-etf-flow/" title="national-team-etf-flow" loading="lazy" style={{ width: '100%', height: 640, border: '1px solid var(--border)', borderRadius: 6, background: '#fff' }} />
-            <div className="hint" style={{ fontSize: 10 }}>若上方空白（对方站点禁止被嵌入），点 <a href="https://wj624.github.io/national-team-etf-flow/" target="_blank" rel="noreferrer">在新窗口打开</a>。本站数据与之口径可能不同，以各自页面为准。</div>
-          </>
-        )}
+      {/* ═══ Hero：今日国家队动向结论（2026-11-17 UI 优化：关键信息一眼可见）═══ */}
+      <div className="panel" style={{ marginBottom: 12, borderColor: streak > 0 ? 'var(--up)' : streak < 0 ? 'var(--down)' : 'var(--border)', borderWidth: streak !== 0 ? 2 : 1 }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 22, flexWrap: 'wrap' }}>
+          <div style={{ minWidth: 220, flex: 1 }}>
+            <div style={{ fontSize: 10, color: 'var(--muted)', display: 'flex', alignItems: 'center', gap: 6 }}>
+              <span style={{ width: 8, height: 8, borderRadius: '50%', background: lastStr >= 50 ? 'var(--up)' : 'var(--muted)', display: 'inline-block', animation: 'natpulse 1.6s ease-in-out infinite' }} />
+              国家队动向 · 数据日 {fmtD(last.date)}{stale ? <span style={{ color: 'var(--down)' }}>⚠滞后</span> : null}
+            </div>
+            <div style={{ fontSize: 21, fontWeight: 900, marginTop: 4 }}>
+              {streak === 1
+                ? <>当日净申购 <span style={{ color: 'var(--up)' }}>+{streakSum} 亿</span></>
+                : streak === -1
+                  ? <>当日净赎回 <span style={{ color: 'var(--down)' }}>{streakSum} 亿</span></>
+                  : streak > 1
+                    ? <>连续 <span style={{ color: 'var(--up)' }}>{streak}</span> 日净申购 · 合计 <span style={{ color: 'var(--up)' }}>+{streakSum} 亿</span></>
+                    : streak < -1
+                      ? <>连续 <span style={{ color: 'var(--down)' }}>{Math.abs(streak)}</span> 日净赎回 · 合计 <span style={{ color: 'var(--down)' }}>{streakSum} 亿</span></>
+                      : <>最新一日 <span className="muted">无净变动</span></>}
+            </div>
+            <div style={{ fontSize: 11, color: 'var(--muted)', marginTop: 3 }}>
+              最新净额 <b className={last.netYi >= 0 ? 'up' : 'down'}>{last.netYi >= 0 ? '+' : ''}{last.netYi} 亿</b> · {defcon.text} · {verdictTxt} · 占历史峰值 {pctOfPeak}%
+            </div>
+          </div>
+          <div style={{ minWidth: 200 }}>
+            <div style={{ fontSize: 10, color: 'var(--muted)', marginBottom: 3 }}>强度指数 <b style={{ color: lastStr >= 50 ? 'var(--accent)' : 'var(--muted)' }}>{lastStr}/100</b></div>
+            <div style={{ height: 8, background: 'var(--panel)', borderRadius: 4, overflow: 'hidden' }}>
+              <div style={{ height: '100%', width: lastStr + '%', background: lastStr >= 80 ? 'var(--up)' : lastStr >= 50 ? 'var(--accent)' : 'var(--muted)', borderRadius: 4, transition: 'width .4s' }} />
+            </div>
+            <div style={{ fontSize: 10, color: 'var(--muted)', marginTop: 4 }}>
+              协同度 <b>{lastS}%</b>（{last.netYi < 0 ? `${last.redCount ?? '—'}/${last.etfCount ?? '—'} 只赎回` : `${last.subCount ?? '—'}/${last.etfCount ?? '—'} 只申购`}）· {defcon.text}
+            </div>
+          </div>
+        </div>
       </div>
 
-      {/* ═══ ⓪ 每日净申购（用户要求置顶，2026-11-07）═══ */}
-      <div className="panel" style={{ marginBottom: 12 }}>
-        <h3>每日净申购 / 赎回<span className="page-tag">区间可切换 · 点柱看逐日明细</span></h3>
-        <NetChart daily={daily.slice(-250)} />
-        <div className="hint">上方按钮切换区间（默认近3月，柱更宽更好点）。点任意柱 = 当日全明细（净额 / 申赎家数 / 协同 / 强度 / 规模 / 累计）。白边高亮柱 = 强信号日（强度≥80）。协同 = 当日申购的 ETF 数占比（≥70% 强协同）；强度 = 净申购额×协同度×家数+逆势托底（0-100 分）。大额净申购 + 指数急跌 = 国家队抄底信号。</div>
+      {/* ═══ 三大 KPI ═══ */}
+      <div className="cards" style={{ marginBottom: 10 }}>
+        <div className="card" style={{ borderColor: 'var(--accent)' }}>
+          <div className="k">国家队持仓规模</div>
+          <div className="v" style={{ fontSize: 24 }}>{cur} <span style={{ fontSize: 12 }}>亿</span></div>
+          <div className="note">{last.etfCount || 55} 只宽基 ETF · 份额口径</div>
+        </div>
+        <div className="card">
+          <div className="k">历史最高</div>
+          <div className="v" style={{ fontSize: 24, color: 'var(--muted)' }}>{peak} <span style={{ fontSize: 12 }}>亿</span></div>
+          <div className="note">{peakDay ? fmtD(peakDay.date) : '—'}</div>
+        </div>
+        <div className="card" style={{ borderColor: pctOfPeak < 50 ? 'var(--up)' : 'var(--border)', borderWidth: 2 }}>
+          <div className="k">当前占最高</div>
+          <div className="v" style={{ fontSize: 26, fontWeight: 900, color: pctOfPeak < 50 ? 'var(--up)' : pctOfPeak < 75 ? 'var(--accent)' : 'var(--down)' }}>{pctOfPeak}%</div>
+          <div className="note" style={{ fontWeight: 700 }}>{verdictTxt}</div>
+        </div>
       </div>
 
       {/* ═══ 盘中实时（60 秒刷新：分时定调 / 放量倍数 / 脉冲流水 / 实时行情条）═══ */}
@@ -379,7 +420,7 @@ export default function NatEtfBoard() {
           : { t: '清淡', c: 'var(--muted)' };
         return (
           <div className="panel" style={{ marginBottom: 12, borderColor: verdict.c === 'var(--up)' ? 'var(--up)' : 'var(--border)' }}>
-            <h3>盘中实时 · 大额放量监控<span className="page-tag">{it.time} · 每60秒自动刷新</span></h3>
+            <h3>盘中实时 · 国家队篮子放量监控（16 只宽基合计）<span className="page-tag">{it.time} · 每60秒自动刷新</span></h3>
             <div style={{ display: 'flex', gap: 18, alignItems: 'flex-start', flexWrap: 'wrap', marginBottom: 8 }}>
               <div>
                 <div style={{ fontSize: 10, color: 'var(--muted)' }}>分时定调</div>
@@ -393,7 +434,7 @@ export default function NatEtfBoard() {
               <div>
                 <div style={{ fontSize: 10, color: 'var(--muted)' }}>篮子盘中累计</div>
                 <div style={{ fontSize: 16, fontWeight: 600 }}>{it.cumYi} 亿</div>
-                <div style={{ fontSize: 10, color: 'var(--muted)' }}>{it.baseMode || '—'} {it.baseYi ?? '—'} 亿</div>
+                <div style={{ fontSize: 10, color: 'var(--muted)' }}>{it.baseYi != null ? `${it.baseMode || '基准'} ${it.baseYi} 亿` : '昨日基准待积累'}</div>
               </div>
             </div>
             {/* 今日分时成交额（红柱）× 昨日同刻（灰虚线基准） */}
@@ -401,20 +442,23 @@ export default function NatEtfBoard() {
             {/* 实时行情条（横向滚动） */}
             {basket.length > 0 && (
               <div style={{ display: 'flex', gap: 6, overflowX: 'auto', paddingBottom: 4 }}>
-                {basket.map((x) => (
+                {basket.map((x) => {
+                  const nm = String(x.name || x.code || '');
+                  return (
                   <div key={x.code} style={{ flex: '0 0 auto', padding: '4px 8px', borderRadius: 6, border: '1px solid var(--border)', textAlign: 'center' }}>
-                    <div style={{ fontSize: 10, color: 'var(--muted)', whiteSpace: 'nowrap' }}>{x.name.length > 8 ? x.name.slice(0, 8) : x.name}</div>
+                    <div style={{ fontSize: 10, color: 'var(--muted)', whiteSpace: 'nowrap' }}>{nm.length > 8 ? nm.slice(0, 8) : nm}</div>
                     <div style={{ fontSize: 12, fontWeight: 700, color: x.pct >= 0 ? 'var(--up)' : 'var(--down)' }}>{x.pct != null ? (x.pct >= 0 ? '+' : '') + x.pct.toFixed(2) + '%' : '-'}</div>
                     <div style={{ fontSize: 9, color: 'var(--muted)' }}>{x.amountYi != null ? x.amountYi + ' 亿' : '-'}</div>
                   </div>
-                ))}
+                  );
+                })}
               </div>
             )}
             {/* 分时脉冲流水 */}
-            {it.events.length > 0 && (
+            {(it.events || []).length > 0 && (
               <div style={{ marginTop: 8 }}>
-                <div style={{ fontSize: 11, color: 'var(--muted)', marginBottom: 4 }}>分时脉冲流水（双门槛：≥1亿 且 ≥2× · 命中即推送 Bark）</div>
-                {it.events.map((e, i) => (
+                <div style={{ fontSize: 11, color: 'var(--muted)', marginBottom: 4 }}>分时放量脉冲（≥1亿 且 ≥2×）</div>
+                {(it.events || []).map((e, i) => (
                   <div key={e.ts + '_' + i} style={{ display: 'flex', gap: 8, fontSize: 12, padding: '3px 0', borderBottom: '1px solid rgba(255,255,255,.05)' }}>
                     <span style={{ color: 'var(--muted)', width: 40 }}>{e.at}</span>
                     <span style={{ fontWeight: 600, flex: 1, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{e.name}</span>
@@ -425,115 +469,82 @@ export default function NatEtfBoard() {
                 ))}
               </div>
             )}
-            <div className="hint" style={{ fontSize: 10 }}>
-              {it.phase === 'open'
-                ? '盘中每5分钟自动巡检（避开 9:30-9:40 / 13:00-13:10 失真窗），命中大额放量推送 Bark 并记录进流水。份额是 T+1 收盘口径，盘中「量」看这里。'
-                : '休市中 · 盘中监控 9:30-15:00 每5分钟自动巡检；下方份额类数据为最近交易日收盘口径。'}
-            </div>
           </div>
         );
       })()}
 
-      {/* ═══ ① 三大 KPI 卡 + 协同/强度/定调 ═══ */}
-      <div className="cards" style={{ marginBottom: 10 }}>
-        <div className="card" style={{ borderColor: 'var(--accent)' }}>
-          <div className="k">国家队持仓规模</div>
-          <div className="v" style={{ fontSize: 24 }}>{cur} <span style={{ fontSize: 12 }}>亿</span></div>
-          <div className="note">29 只汇金宽基 ETF</div>
-        </div>
-        <div className="card">
-          <div className="k">历史最高</div>
-          <div className="v" style={{ fontSize: 24, color: 'var(--muted)' }}>{peak} <span style={{ fontSize: 12 }}>亿</span></div>
-          <div className="note">{peakDay ? fmtD(peakDay.date) : '—'}</div>
-        </div>
-        <div className="card" style={{ borderColor: pctOfPeak < 50 ? 'var(--up)' : 'var(--border)', borderWidth: 2 }}>
-          <div className="k">当前占最高</div>
-          <div className="v" style={{ fontSize: 26, fontWeight: 900, color: pctOfPeak < 50 ? 'var(--up)' : pctOfPeak < 75 ? 'var(--accent)' : 'var(--down)' }}>{pctOfPeak}%</div>
-          <div className="note" style={{ fontWeight: 700 }}>{verdictTxt}</div>
-        </div>
-      </div>
-
-      {/* 口径免责（常驻，2026-11-07 参考 wj624/shenlong 口径自律） */}
-      <div className="hint" style={{ margin: '0 0 10px', padding: '6px 10px', borderLeft: '3px solid var(--border)', fontSize: 11, color: 'var(--muted)' }}>
-        ⚠️ 口径说明：每日净申购 = 全市场申赎（份额差×收盘价），含所有投资者，<b>不能精确区分国家队</b>，仅方向性跟踪；
-        真实持仓以基金半年报/年报「十大持有人」为准（半年频，滞后≤6 个月）。
-      </div>
-
-      {/* 协同出击 + 强度指数 + 状态 */}
-      <div className="panel" style={{ marginBottom: 12, padding: '10px 14px' }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 20, flexWrap: 'wrap' }}>
-          <div>
-            <div style={{ fontSize: 10, color: 'var(--muted)' }}>协同出击</div>
-            <div style={{ fontSize: 20, fontWeight: 700, color: lastS >= 70 ? 'var(--up)' : 'var(--muted)' }}>{lastS}<span style={{ fontSize: 11 }}>%</span></div>
-            <div style={{ fontSize: 10, color: 'var(--muted)' }}>{last.subCount ?? '—'}/{last.etfCount ?? Object.keys(data.basket || []).length} 只同日申购</div>
-          </div>
-          <div>
-            <div style={{ fontSize: 10, color: 'var(--muted)' }}>强度指数</div>
-            <div style={{ fontSize: 20, fontWeight: 700, color: lastStr >= 80 ? 'var(--up)' : lastStr >= 50 ? 'var(--accent)' : 'var(--muted)' }}>{lastStr}<span style={{ fontSize: 11 }}>/100</span></div>
-            <div style={{ fontSize: 10, color: 'var(--muted)' }}>净申购×协同×家数{last.rescue > 0 ? '·逆势' : ''}</div>
-          </div>
-          <div>
-            <div style={{ fontSize: 10, color: 'var(--muted)' }}>状态</div>
-            <div style={{ fontSize: 16, fontWeight: 700, color: defcon.color }}>{defcon.text}</div>
-            <div style={{ fontSize: 10, color: stale ? 'var(--down)' : 'var(--muted)' }}>{stale ? '⚠ 数据滞后 ' : ''}{fmtD(last.date)} {wd(last.date)}</div>
-          </div>
-          <div style={{ flex: 1, minWidth: 100 }}>
-            <div style={{ fontSize: 10, color: 'var(--muted)', marginBottom: 3 }}>强度条</div>
-            <div style={{ height: 8, background: 'var(--panel)', borderRadius: 4, overflow: 'hidden' }}>
-              <div style={{ height: '100%', width: lastStr + '%', background: lastStr >= 80 ? 'var(--up)' : lastStr >= 50 ? 'var(--accent)' : 'var(--muted)', borderRadius: 4, transition: 'width .3s' }} />
-            </div>
-          </div>
-        </div>
+      {/* ═══ 每日净申购（点柱看逐日明细）═══ */}
+      <div className="panel" style={{ marginBottom: 10 }}>
+        <h3>每日净申购 / 赎回<span className="page-tag">白边=强信号(≥80) · 全市场份额差×收盘价</span></h3>
+        <NetChart daily={daily.slice(-250)} />
       </div>
 
       {/* ═══ ② 持仓规模 ECharts 面积图（每日，自动更新）═══ */}
-      <div className="panel" style={{ marginBottom: 12 }}>
-        <h3>持仓规模走势<span className="page-tag">每日更新 · 29只宽基ETF合计（亿元）</span></h3>
+      <div className="panel" style={{ marginBottom: 10 }}>
+        <h3>持仓规模走势<span className="page-tag">宽基篮子合计(亿) · 占峰值 {pctOfPeak}% · {fmtD(last.date)}</span></h3>
         <MvChart daily={daily} peakDate={peakDay?.date} />
-        <div className="hint">
-          <b>怎么看</b>：规模骤增 + 指数急跌 = 国家队抄底（份额暴增）；规模持续缩水 = 国家队赎回/退出。当前位置 {pctOfPeak}% = {pctOfPeak < 50 ? '已从高点大幅回落，处于历史低位' : pctOfPeak < 75 ? '处于中位区间' : '处于高位'}。
-          份额数据每个交易日 20:00 后自动同步参考站缓存（<b>数据日 {fmtD(last.date)}</b>）。
-        </div>
       </div>
 
-      {/* ═══ 长期持仓规模（季度，放在每日图下方）═══ */}
-      <div className="panel" style={{ marginBottom: 12 }}>
-        <h3>国家队持仓总规模 · 长期<span className="page-tag">2011→2026 季度 · 篮子合计净资产</span></h3>
-        <div ref={ltRef} style={{ width: '100%', height: 260 }} />
-        <div className="hint">
-          <b>怎么读</b>：柱高 = 当季度末 29 只汇金宽基 ETF 合计净资产（亿元）· 柱的快速增长段 = 国家队大幅申购（护底）· 柱的缩水段 = 国家队赎回（退出）。
-          数据来源：东财数据中心 gmbd（基金规模变动），季度披露口径（季度末后约 15-20 天更新）。 当前 49% 占比即相对历史峰值。
-        </div>
-      </div>
-
-      {/* ═══ ④ 折叠详情 ═══ */}
-      <details>
-        <summary style={{ cursor: 'pointer', fontSize: 13, color: 'var(--muted)', padding: '6px 0' }}>📋 更多数据（今日各ETF申购 / 加仓指数 / 汇金仓位区间 / 大额申购日）</summary>
+      {/* ═══ ③ 折叠详情（修复原重复嵌套 details，合并为单层抽屉）═══ */}
+      <details className="panel v2-fold" style={{ marginBottom: 10 }} onToggle={(e) => { if (e.target.open) setTimeout(() => ltChart.current?.resize(), 60); }}>
+        <summary>📋 更多数据（长期季度规模 · 今日各ETF申赎 · 加仓指数 · 汇金区间 · 大额申购日）</summary>
+        <div style={{ marginTop: 10 }}>
+          <div className="panel" style={{ marginBottom: 8 }}>
+            <h3>国家队持仓总规模 · 长期<span className="page-tag">2011→2026 季度净资产(亿)</span></h3>
+            <div ref={ltRef} style={{ width: '100%', height: 240 }} />
+          </div>
 
         {latestByEtf.length > 0 && (() => {
           const maxAbs = Math.max(...latestByEtf.map((x) => Math.abs(x.amountYi)), 1);
+          // 热力图：按 |金额| 降序，红=净申购 绿=净赎回，色深=相对规模
+          const heat = [...latestByEtf].sort((a, b) => Math.abs(b.amountYi) - Math.abs(a.amountYi));
+          const tile = (x, w) => {
+            const inten = Math.min(1, Math.abs(x.amountYi) / maxAbs);
+            const bg = x.amountYi >= 0 ? `rgba(248,81,73,${0.15 + inten * 0.55})` : `rgba(46,204,143,${0.15 + inten * 0.55})`;
+            const nm = String(x.name || x.code || '');
+            return (
+              <div key={x.code} style={{ width: w, background: bg, borderRadius: 6, padding: '6px 8px', border: '1px solid var(--border)' }}>
+                <div style={{ fontSize: 11, fontWeight: 700, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }} title={nm}>{nm.length > 9 ? nm.slice(0, 9) : nm}</div>
+                <div style={{ fontSize: 13, fontWeight: 800, color: x.amountYi >= 0 ? '#ffb3b3' : '#a8e6cf' }}>{x.amountYi >= 0 ? '+' : ''}{x.amountYi} 亿</div>
+                <div style={{ fontSize: 9, color: 'var(--muted)' }}>份额{x.dShares >= 0 ? '+' : ''}{x.dShares} 亿份</div>
+              </div>
+            );
+          };
           return (
             <div className="panel" style={{ marginBottom: 6 }}>
-              <h3 style={{ fontSize: 13 }}>今日申购 / 赎回 · 各ETF明细<span className="page-tag">{fmtD(last.date)} · 份额差×收盘价</span></h3>
-              <table className="tbl compact">
-                <thead><tr><th>ETF</th><th>份额变化</th><th>≈金额</th><th>占比条</th></tr></thead>
-                <tbody>
-                  {latestByEtf.map((x) => (
-                    <tr key={x.code}>
-                      <td className="name">{x.name}<small>{x.code}</small></td>
-                      <td className={x.dShares >= 0 ? 'up' : 'down'} style={{ whiteSpace: 'nowrap' }}>{x.dShares >= 0 ? '+' : ''}{x.dShares} 亿份</td>
-                      <td className={x.amountYi >= 0 ? 'up bold' : 'down bold'} style={{ whiteSpace: 'nowrap' }}>{x.amountYi >= 0 ? '+' : ''}{x.amountYi} 亿</td>
-                      <td>
-                        <div style={{ position: 'relative', height: 8, minWidth: 60 }}>
-                          <div style={{ position: 'absolute', left: '50%', top: 0, bottom: 0, width: 1, background: 'var(--border)' }} />
-                          <div style={{ position: 'absolute', top: 1, bottom: 1, borderRadius: 3, width: (Math.abs(x.amountYi) / maxAbs * 48) + '%', left: x.amountYi >= 0 ? '50%' : undefined, right: x.amountYi < 0 ? '50%' : undefined, background: x.amountYi >= 0 ? 'rgba(248,81,73,.75)' : 'rgba(46,204,143,.7)' }} />
-                        </div>
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-              <div className="hint" style={{ fontSize: 10 }}>红=净申购 绿=净赎回 · 条长=相对规模 · 排行按 |金额| 降序。盘中看不到当日份额（T+1），此表为最近交易日收盘口径；盘中大额放量以推送为准。</div>
+              <h3 style={{ fontSize: 13, display: 'flex', alignItems: 'center', gap: 8 }}>
+                今日申购 / 赎回 · 各ETF
+                <span className="page-tag">{fmtD(last.date)} · 份额差×收盘价</span>
+                <span style={{ marginLeft: 'auto', display: 'flex', gap: 4 }}>
+                  <button className={`mini ${etfDetailView === 'heat' ? 'active-mini' : ''}`} onClick={() => setEtfDetailView('heat')}>热力图</button>
+                  <button className={`mini ${etfDetailView === 'list' ? 'active-mini' : ''}`} onClick={() => setEtfDetailView('list')}>列表</button>
+                </span>
+              </h3>
+              {etfDetailView === 'heat' ? (
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+                  {heat.map((x) => tile(x, 'calc(20% - 6px)'))}
+                </div>
+              ) : (
+                <table className="tbl compact">
+                  <thead><tr><th>ETF</th><th>份额变化</th><th>≈金额</th><th>占比条</th></tr></thead>
+                  <tbody>
+                    {latestByEtf.map((x) => (
+                      <tr key={x.code}>
+                        <td className="name"><span className="name-link" onClick={() => onOpenStock && onOpenStock(String(x.code).padStart(6, '0'), x.name)}>{x.name}</span><small>{x.code}</small></td>
+                        <td className={x.dShares >= 0 ? 'up' : 'down'} style={{ whiteSpace: 'nowrap' }}>{x.dShares >= 0 ? '+' : ''}{x.dShares} 亿份</td>
+                        <td className={x.amountYi >= 0 ? 'up bold' : 'down bold'} style={{ whiteSpace: 'nowrap' }}>{x.amountYi >= 0 ? '+' : ''}{x.amountYi} 亿</td>
+                        <td>
+                          <div style={{ position: 'relative', height: 8, minWidth: 60 }}>
+                            <div style={{ position: 'absolute', left: '50%', top: 0, bottom: 0, width: 1, background: 'var(--border)' }} />
+                            <div style={{ position: 'absolute', top: 1, bottom: 1, borderRadius: 3, width: (Math.abs(x.amountYi) / maxAbs * 48) + '%', left: x.amountYi >= 0 ? '50%' : undefined, right: x.amountYi < 0 ? '50%' : undefined, background: x.amountYi >= 0 ? 'rgba(248,81,73,.75)' : 'rgba(46,204,143,.7)' }} />
+                          </div>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              )}
+              <div className="hint" style={{ fontSize: 10 }}>红=净申购 绿=净赎回 · 色深/条长=相对规模 · 按 |金额| 降序。盘中看不到当日份额（T+1），此为最近交易日收盘口径；盘中大额放量以推送为准。</div>
             </div>
           );
         })()}
@@ -550,14 +561,6 @@ export default function NatEtfBoard() {
           );
         })()}
 
-        {data.nf?.jiacang?.delta?.length > 0 && (
-          <div className="panel" style={{ marginBottom: 8 }}>
-            <h3>每日份额变化<span className="page-tag">亿份 · 近120日 · 点柱看明细</span></h3>
-            <DeltaChart delta={data.nf.jiacang.delta} daily={data.nf?.daily || []} />
-            <div className="hint" style={{ fontSize: 10 }}>红=净申购 绿=净赎回 · 1月中下旬的连续大额赎回潮为真实数据（篮子总份额 6750→4219 亿份且未回补，与参考站市值峰值→低点一致）</div>
-          </div>
-        )}
-
         {(() => {
           const g = new Map();
           for (const x of data.basket || []) {
@@ -572,7 +575,7 @@ export default function NatEtfBoard() {
                 <tbody>
                   {list.map((x) => (
                     <tr key={x.code}>
-                      <td className="name">{x.name}<small>{x.code}</small></td>
+                      <td className="name"><span className="name-link" onClick={() => onOpenStock && onOpenStock(String(x.code).padStart(6, '0'), x.name)}>{x.name}</span><small>{x.code}</small></td>
                       <td className={x.pct >= 0 ? 'up' : 'down'}>{x.pct != null ? fmtPct(x.pct) : '-'}</td>
                       <td className="bold">{x.amountYi != null ? x.amountYi + ' 亿' : '-'}</td>
                     </tr>
@@ -589,15 +592,15 @@ export default function NatEtfBoard() {
             <table className="tbl compact">
               <thead><tr><th>ETF</th><th>汇金占比A</th><th>当前区间</th></tr></thead>
               <tbody>
-                {huijin.slice(0, 15).map((x) => (
-                  <tr key={x.code}>
-                    <td className="name">{x.name}<small>{x.code}</small></td>
-                    <td className="muted">{x.A}%<small> {x.asOf?.slice(5).replace('-', '/')}</small></td>
-                    <td className="bold" style={{ color: x.lo >= 50 ? 'var(--up)' : x.hi <= 30 ? 'var(--muted)' : 'var(--accent)' }}>
-                      {x.lo}% ~ {x.hi}%{x.hi > 100 && <small style={{ color: 'var(--down)' }}> 超峰</small>}
-                    </td>
-                  </tr>
-                ))}
+                  {huijin.slice(0, 15).map((x) => (
+                    <tr key={x.code}>
+                      <td className="name"><span className="name-link" onClick={() => onOpenStock && onOpenStock(String(x.code).padStart(6, '0'), x.name)}>{x.name}</span><small>{x.code}</small></td>
+                      <td className="muted">{x.A}%<small style={{ display: 'block' }}>{x.asOf?.slice(5).replace('-', '/')}</small></td>
+                      <td className="bold" style={{ color: x.lo >= 50 ? 'var(--up)' : x.hi <= 30 ? 'var(--muted)' : 'var(--accent)' }}>
+                        {x.lo}%~{x.hi}%{x.hi > 100 && <small style={{ color: 'var(--down)' }}> 超峰</small>}
+                      </td>
+                    </tr>
+                  ))}
               </tbody>
             </table>
             <div className="hint" style={{ fontSize: 10 }}>
@@ -619,7 +622,48 @@ export default function NatEtfBoard() {
             </table>
           </div>
         )}
+        </div>
       </details>
+
+      {/* ═══ 16 只宽基篮子 · 日度申赎全景热力图（折叠）═══ */}
+      {data.nf?.perEtf?.etfs?.length > 0 && (() => {
+        const pe = data.nf.perEtf;
+        const maxAbs = Math.max(...pe.etfs.flatMap((e) => e.deltas.map((v) => Math.abs(v ?? 0))), 1);
+        const color = (v) => {
+          if (v == null) return 'var(--panel)';
+          const i = Math.min(1, Math.abs(v) / maxAbs);
+          return v >= 0 ? `rgba(248,81,73,${0.12 + i * 0.6})` : `rgba(46,204,143,${0.12 + i * 0.6})`;
+        };
+        return (
+          <details className="panel v2-fold">
+            <summary>🧊 {pe.etfs.length} 只宽基 ETF · 日度申赎热力矩阵（红=净申购 · 绿=净赎回）</summary>
+            <div style={{ overflowX: 'auto', marginTop: 8 }}>
+              <table className="tbl compact" style={{ minWidth: 560 }}>
+                <thead>
+                  <tr>
+                    <th style={{ position: 'sticky', left: 0, background: 'var(--panel)', zIndex: 1 }}>ETF</th>
+                    {pe.dates.map((d) => <th key={d} style={{ fontSize: 9, padding: '3px 2px', whiteSpace: 'nowrap' }}>{d}</th>)}
+                  </tr>
+                </thead>
+                <tbody>
+                  {pe.etfs.map((e) => (
+                    <tr key={e.code}>
+                      <td className="name" style={{ position: 'sticky', left: 0, background: 'var(--panel)', zIndex: 1, fontSize: 11, whiteSpace: 'nowrap' }}>{String(e.name || e.code || '').replace(/ETF|基金/g, '')}</td>
+                      {e.deltas.map((v, i) => (
+                        <td key={i} style={{ padding: '3px 2px' }}>
+                          <div style={{ background: color(v), borderRadius: 3, height: 22, minWidth: 30, display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: 9, fontWeight: 700, color: v != null && Math.abs(v) / maxAbs > 0.45 ? '#fff' : 'var(--muted)' }} title={`${e.name} ${pe.dates[i]}：${v == null ? '无数据' : `${v > 0 ? '+' : ''}${v}亿`}`}>
+                            {v != null && Math.abs(v) / maxAbs > 0.3 ? Math.abs(v).toFixed(1) : ''}
+                          </div>
+                        </td>
+                      ))}
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </details>
+        );
+      })()}
     </div>
   );
 }

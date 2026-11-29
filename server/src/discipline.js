@@ -6,6 +6,8 @@ import { fileURLToPath } from 'node:url';
 import { getUser } from './userstore.js';
 import { getQuotes } from './em.js';
 import { sendPush } from './push.js';
+import { buildTradelog, computeOpenPositions } from './tradelog.js';
+import { historyState } from './history.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DIR = path.join(__dirname, '..', 'data', 'discipline');
@@ -190,9 +192,26 @@ export async function evaluateDiscipline(state, phase = 'open') {
   const zbSet = new Set(zb.map((s) => s.code));
 
   const user = getUser();
-  const trades = listTrades();
+  const localTrades = listTrades();
+  // 打通《交易日志》（tradelog.json）：用户在交易日志录一次未平仓与历史交割，纪律引擎自动共享持仓成本与连亏笔数
+  let tlPositions = [];
+  let tlSegments = [];
+  try {
+    const tl = await buildTradelog();
+    tlPositions = computeOpenPositions(tl?.trades || []);
+    tlSegments = tl?.segments || [];
+  } catch { /* ignore */ }
+  const mergedBuyTrades = [
+    ...localTrades.filter((t) => t.side === 'buy' && t.cost != null),
+    ...tlPositions.map((p) => ({ code: p.code, name: p.name, side: 'buy', cost: p.avgCost, ts: Date.now() })),
+  ];
+  const mergedPnlTrades = [
+    ...localTrades.filter((t) => t.pnl != null),
+    ...tlSegments.slice(-10).map((s, idx) => ({ code: s.code, name: s.name, pnl: s.pnlAmt, ts: idx })),
+  ];
+  const trades = localTrades;
   const watchCodes = (user.watchlist || []).map((w) => w.code).filter(Boolean);
-  const tradeCodes = trades.map((t) => t.code).filter(Boolean);
+  const tradeCodes = [...new Set([...trades.map((t) => t.code), ...tlPositions.map((p) => p.code)])].filter(Boolean);
   const scopeCodes = [...new Set([...watchCodes, ...tradeCodes])];
 
   const out = [];
@@ -214,17 +233,21 @@ export async function evaluateDiscipline(state, phase = 'open') {
 
   const qm = scopeCodes.length ? await loadQuotes(scopeCodes) : new Map();
 
-  // 1) 竞价高开无量
+  // 1) 竞价高开无量（严格仅在 9:15-9:30 竞价阶段触发，杜绝盘中全天微涨股误报 critical 告警）
   {
     const r = RULES.find((x) => x.id === 'gapVol');
+    const inAuction = phase === 'auction' || phase === 'auction_end';
     let sample = null;
-    for (const code of scopeCodes) {
-      const q = qm.get(code);
-      if (!q) continue;
-      if ((q.pct ?? 0) > 0 && q.volRatio != null && q.volRatio < 3) { sample = q; break; }
+    if (inAuction) {
+      for (const code of scopeCodes) {
+        const q = qm.get(code);
+        if (!q) continue;
+        if ((q.pct ?? 0) >= 2 && q.volRatio != null && q.volRatio < 3) { sample = q; break; }
+      }
     }
     if (!scopeCodes.length) setLive(r.id, 'na');
-    else if (sample) { setLive(r.id, 'triggered'); fire(r, `${sample.name} 高开 ${(sample.pct).toFixed(1)}% 但量比仅 ${sample.volRatio}，疑似虚假强势`); }
+    else if (!inAuction) setLive(r.id, 'cleared');
+    else if (sample) { setLive(r.id, 'triggered'); fire(r, `${sample.name} 竞价高开 ${(sample.pct).toFixed(1)}% 但量比仅 ${sample.volRatio}，疑似虚假强势`); }
     else setLive(r.id, 'armed');
   }
 
@@ -281,28 +304,39 @@ export async function evaluateDiscipline(state, phase = 'open') {
     } else setLive(r.id, 'armed');
   }
 
-  // 6) 止损（需持仓成本）
+  // 6) 止损（需持仓成本：同时检验跌破入场价 -3% 或 跌破日线 MA5）
   {
     const r = RULES.find((x) => x.id === 'stopLoss');
-    if (!trades.some((t) => t.side === 'buy' && t.cost != null)) { setLive(r.id, 'na'); }
+    if (!mergedBuyTrades.length) { setLive(r.id, 'na'); }
     else {
       let hit = null;
-      for (const t of trades) {
+      for (const t of mergedBuyTrades) {
         if (t.side !== 'buy' || t.cost == null) continue;
         const q = qm.get(t.code);
         if (!q || q.price == null) continue;
         const pnlPct = (q.price - t.cost) / t.cost * 100;
-        if (pnlPct <= -3) { hit = { t, pnlPct }; break; }
+        const bars = historyState.bars?.[t.code] || [];
+        const ma5 = bars.length >= 5 ? +(bars.slice(-5).reduce((s, b) => s + (+b[2] || 0), 0) / 5).toFixed(2) : null;
+        const breakMa5 = ma5 != null && q.price < ma5 * 0.992 && pnlPct < 0;
+        if (pnlPct <= -3 || breakMa5) {
+          hit = { t, pnlPct, ma5, breakMa5, price: q.price };
+          break;
+        }
       }
-      if (hit) { setLive(r.id, 'triggered'); fire(r, `${hit.t.name} 跌破入场价 ${hit.pnlPct.toFixed(1)}%（≤-3%），硬止损不摊平`); }
-      else setLive(r.id, 'armed');
+      if (hit) {
+        setLive(r.id, 'triggered');
+        const why = hit.pnlPct <= -3
+          ? `跌破入场价 ${hit.pnlPct.toFixed(1)}%（≤-3%）`
+          : `现价 ${hit.price} 跌破 MA5(${hit.ma5}) 且浮亏 ${hit.pnlPct.toFixed(1)}%`;
+        fire(r, `${hit.t.name} ${why}，硬止损不摊平`);
+      } else setLive(r.id, 'armed');
     }
   }
 
-  // 7) 连亏 2 笔
+  // 7) 连亏 2 笔（融合交易日志已平仓段 + 当日纪律录入）
   {
     const r = RULES.find((x) => x.id === 'consecLoss');
-    const withPnl = trades.filter((t) => t.pnl != null).sort((a, b) => a.ts - b.ts);
+    const withPnl = mergedPnlTrades.filter((t) => t.pnl != null);
     let streak = 0;
     for (const t of withPnl) { streak = t.pnl < 0 ? streak + 1 : 0; }
     if (!withPnl.length) setLive(r.id, 'na');

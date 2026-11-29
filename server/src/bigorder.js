@@ -9,7 +9,7 @@
 // 监控列表 = 自选股 + 作战卡 picks + 涨停池前 N（无需手动维护，上限 30 只）。
 // 事件流经 takeEvents() 交给 alerts.js 发告警（10 分钟去重）。
 
-import { getMinute } from './em.js';
+import { getMinute, getQuotes } from './em.js';
 import { getUser } from './userstore.js';
 import { buildSealupCandidates } from './sealup.js';
 
@@ -20,6 +20,7 @@ const MAX_STOCKS = 30;  // 单轮监控上限（保护数据源）
 const ROUND_MS = 30_000;
 
 const stocks = new Map(); // code -> 监控态
+const prevQuotes = new Map(); // code -> { pct, amount, sealFund, ts }（批量快照差分用）
 const events = [];        // 大单事件流
 let inFlight = false;
 let lastRoundAt = 0;
@@ -71,33 +72,66 @@ function pushEvent(e) {
   if (events.length > 100) events.splice(0, events.length - 100);
 }
 
-/** 跑一轮监控（30 秒一轮，盘中调用） */
+/** 跑一轮监控（30 秒一轮，盘中调用：1) getQuotes 单次批量极速快照差分捕捉点火急拉与封单骤减；2) 6并发拉分时量能） */
 export async function runBigOrderScan(state) {
   if (inFlight) return;
   inFlight = true;
   const t0 = Date.now();
   try {
-    for (const [code, name] of monitorCodes(state)) {
-      try {
-        const m = await getMinute(code);
-        const a = analyzeMinute(m.points);
-        if (!a) continue;
-        const prev = stocks.get(code) || { streak: 0 };
-        const dayPct = m.prevClose ? +(((a.price - m.prevClose) / m.prevClose) * 100).toFixed(2) : null;
-        const streak = a.ratio >= SUSTAIN ? (prev.streak || 0) + 1 : 0;
-        const verdict = streak >= 2 && a.verdict !== 'quiet'
-          ? (a.verdict === 'bigsell' ? 'bigsell2' : 'bigbuy2')
-          : a.verdict;
-        stocks.set(code, {
-          code, name: m.name || name, ...a, dayPct, streak, verdict,
-          vwapRel: a.vwap ? (a.price >= a.vwap ? 'above' : 'below') : null,
-          updatedAt: Date.now(),
-        });
-        // 事件：进入大单状态或升级持续大单时各报一次（alerts 层再 10 分钟去重）
-        if (prev.verdict !== verdict && (verdict === 'bigbuy' || verdict === 'bigsell' || verdict === 'bigbuy2' || verdict === 'bigsell2')) {
-          pushEvent({ code, name: m.name || name, kind: verdict, ratio: a.ratio, chg: a.chg, price: a.price, streak });
+    const targets = monitorCodes(state);
+    const codes = targets.map(([c]) => c);
+
+    // 1) 单次批量行情快照差分（耗时仅 ~150ms）：捕捉「主力点火急拉」与「涨停封单骤减」
+    try {
+      const qs = await getQuotes(codes);
+      const ztMap = new Map((state?.pools?.zt || []).map((z) => [String(z.code), z]));
+      for (const q of qs || []) {
+        if (!q?.code || !(q.price > 0)) continue;
+        const c = String(q.code);
+        const ztRow = ztMap.get(c);
+        const curSeal = ztRow?.sealFund || 0;
+        const prev = prevQuotes.get(c);
+        if (prev && Date.now() - prev.ts < 120_000) {
+          const dPct = Number.isFinite(q.pct) && Number.isFinite(prev.pct) ? +(q.pct - prev.pct).toFixed(2) : 0;
+          const dAmt = Number.isFinite(q.amount) && Number.isFinite(prev.amount) ? q.amount - prev.amount : 0;
+          // 点火急拉：单轮跳升 >= 1.5% 且区间成交额 >= 1200 万
+          if (dPct >= 1.5 && dAmt >= 1.2e7) {
+            pushEvent({ code: c, name: q.name || c, kind: 'bigbuy2', ratio: +(dAmt / 5e6).toFixed(1), chg: dPct, price: q.price, streak: 2, tag: '🔥主力点火急拉' });
+          }
+          // 封单骤减预警：前次封单 >= 3000 万，本次骤降超过 50% 或跌破 1500 万
+          if (prev.sealFund >= 3e7 && curSeal > 0 && (curSeal <= prev.sealFund * 0.5 || curSeal < 1.5e7)) {
+            pushEvent({ code: c, name: q.name || c, kind: 'bigsell2', ratio: +((prev.sealFund - curSeal) / 1e7).toFixed(1), chg: dPct, price: q.price, streak: 2, tag: `🚨封单骤减(${(prev.sealFund / 1e8).toFixed(2)}亿→${(curSeal / 1e8).toFixed(2)}亿)` });
+          }
         }
-      } catch { /* 单票失败跳过，不影响其他 */ }
+        prevQuotes.set(c, { pct: q.pct, amount: q.amount, sealFund: curSeal, ts: Date.now() });
+      }
+    } catch { /* 批量快照失败不阻塞分时扫描 */ }
+
+    // 2) 6 并发批次拉取分时（将原 30 次串行耗时从 9 秒降至 ~1.2 秒）
+    const CONC = 6;
+    for (let i = 0; i < targets.length; i += CONC) {
+      const batch = targets.slice(i, i + CONC);
+      await Promise.all(batch.map(async ([code, name]) => {
+        try {
+          const m = await getMinute(code);
+          const a = analyzeMinute(m.points);
+          if (!a) return;
+          const prev = stocks.get(code) || { streak: 0 };
+          const dayPct = m.prevClose ? +(((a.price - m.prevClose) / m.prevClose) * 100).toFixed(2) : null;
+          const streak = a.ratio >= SUSTAIN ? (prev.streak || 0) + 1 : 0;
+          const verdict = streak >= 2 && a.verdict !== 'quiet'
+            ? (a.verdict === 'bigsell' ? 'bigsell2' : 'bigbuy2')
+            : a.verdict;
+          stocks.set(code, {
+            code, name: m.name || name, ...a, dayPct, streak, verdict,
+            vwapRel: a.vwap ? (a.price >= a.vwap ? 'above' : 'below') : null,
+            updatedAt: Date.now(),
+          });
+          if (prev.verdict !== verdict && (verdict === 'bigbuy' || verdict === 'bigsell' || verdict === 'bigbuy2' || verdict === 'bigsell2')) {
+            pushEvent({ code, name: m.name || name, kind: verdict, ratio: a.ratio, chg: a.chg, price: a.price, streak });
+          }
+        } catch { /* 单票失败跳过 */ }
+      }));
     }
     lastRoundAt = Date.now();
     lastRoundMs = lastRoundAt - t0;

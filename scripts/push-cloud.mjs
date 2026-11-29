@@ -41,13 +41,14 @@ function resolveToken() {
 }
 
 async function main() {
-  const [tickPools, review, scan, auction, global, us, sentiment, sectors, news, heatmap, leaders, anomalyToday, anomalyDates, futupos] = await Promise.all([
+  const [tickPools, review, scan, auction, global, us, sentiment, sectors, news, heatmap, leaders, anomalyToday, anomalyDates, futupos, guazhai] = await Promise.all([
     get('snapshot'), get('review'), get('scan'), get('auction'),
     get('global').catch(() => []), get('us').catch(() => []), get('sentiment').catch(() => ({ themes: [] })),
     get('sectors').catch(() => []), get('news').catch(() => []),
     get('heatmap').catch(() => ({ groups: [] })), get('leaders').catch(() => null),
   get('anomaly/today').catch(() => ({ events: [] })), get('anomaly/dates').catch(() => []),
   get('futupos').catch(() => null),
+  get('guazhai').catch(() => null),
   ]);
 
   // 行情未就绪时不推送：不要把空快照发到 Pages（手机/演示站会全板块空白）
@@ -62,6 +63,7 @@ async function main() {
     review, scan, auction, global, us, sentiment, sectors, news, heatmap, leaders,
   anomaly: { today: anomalyToday, dates: anomalyDates },
   ...(futupos && futupos.date ? { futupos } : {}),
+  ...(guazhai && guazhai.day ? { guazhai } : {}),
   };
   const outFile = path.join(ROOT, 'docs', 'cloud', 'data.json');
   fs.mkdirSync(path.dirname(outFile), { recursive: true });

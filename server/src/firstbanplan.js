@@ -70,7 +70,7 @@ export function buildFirstBanPlan(state) {
       phase,
       ztCount,
       firstCount: g.stocks.length,
-      stocks: gateRows(g.stocks).safe.sort((a, b) => b.score - a.score).slice(0, STOCK_N),   // 避雷后取前 N
+      stocks: (() => { const g0 = gateRows(g.stocks); return g0.safe.concat(g0.warned).sort((a, b) => b.score - a.score).slice(0, STOCK_N); })(),   // 避雷（仅剔 pass，保留 warn）后取前 N
     };
   });
   dirs.sort((a, b) => b.score - a.score);

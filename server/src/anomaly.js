@@ -20,8 +20,14 @@ const DIR = path.join(__dirname, '..', 'data', 'anomaly');
 
 const DELTA = 1.5;          // 相邻两轮涨跌幅变化阈值（%）
 const MAX_PER_ROUND = 200;  // 单轮最多记录条数，防止极端行情写爆文件
-const LIMIT_UP = 9.7;       // 涨停判定
-const LIMIT_DOWN = -9.7;    // 跌停判定
+// 按板别动态涨跌停线：10cm 主板 ±9.7% / 20cm 双创 ±19.7% / 30cm 北交 ±29.7% / ST ±4.8%
+function limitPctOf(code, name) {
+  if (/ST/i.test(name || '')) return 4.8;
+  const c = String(code || '');
+  if (c.startsWith('30') || c.startsWith('68')) return 19.7;
+  if (/^(4|8|92)/.test(c)) return 29.7;
+  return 9.7;
+}
 
 export function dayOf(ts = Date.now()) {
   const bj = new Date(ts + 8 * 3600 * 1000);
@@ -86,14 +92,15 @@ export function detectAnomaly(rows, pools, persist = true) {
         delta: +d.toFixed(2), price: info.price, intervalMs,
       });
     }
-    // 触板 / 跌停：本轮新达到
+    // 触板 / 跌停：本轮新达到（按板别动态阈值，杜绝 20cm 涨 10% 误报触板）
     for (const [code, info] of cur) {
       const p = prevFrame.get(code);
       if (!p) continue;
-      if (p.pct < LIMIT_UP && info.pct >= LIMIT_UP) {
+      const lim = limitPctOf(code, info.name);
+      if (p.pct < lim && info.pct >= lim) {
         fresh.push({ t: now, code, name: info.name, type: '触板', from: +p.pct.toFixed(2), to: +info.pct.toFixed(2), delta: +(info.pct - p.pct).toFixed(2), price: info.price, intervalMs });
       }
-      if (p.pct > LIMIT_DOWN && info.pct <= LIMIT_DOWN) {
+      if (p.pct > -lim && info.pct <= -lim) {
         fresh.push({ t: now, code, name: info.name, type: '跌停', from: +p.pct.toFixed(2), to: +info.pct.toFixed(2), delta: +(info.pct - p.pct).toFixed(2), price: info.price, intervalMs });
       }
     }
@@ -121,8 +128,8 @@ export function detectAnomaly(rows, pools, persist = true) {
       for (const s of pools.zt || []) {
         const before = prevSeal.get(s.code);
         const nowSeal = s.sealFund || 0;
-        // 封单缩水 >30% 且绝对值 >3000万 → 撤单预警
-        if (before && before > 3e6 && nowSeal > 0 && nowSeal < before * 0.7) {
+        // 封单缩水 >30% 且绝对值 >3000万 → 撤单预警（修复原 3e6=300万 笔误）
+        if (before && before > 3e7 && nowSeal > 0 && nowSeal < before * 0.7) {
           fresh.push({
             t: now, code: s.code, name: s.name, type: '封单骤减',
             from: null, to: s.pct != null ? +s.pct.toFixed(2) : null,

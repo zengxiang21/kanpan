@@ -66,6 +66,10 @@ export default function FngChart({ points, height = 110, color = 'var(--accent)'
   const activePoint = active ? points[active.i] : null;
   const activeTier = activePoint ? tierOf(activePoint[1]) : null;
 
+  const clampY = (val) => Math.max(0, Math.min(H, yOf(val)));
+  const y75 = clampY(75);
+  const y25 = clampY(25);
+
   return (
     <div style={{ position: 'relative' }}>
       <svg
@@ -76,15 +80,21 @@ export default function FngChart({ points, height = 110, color = 'var(--accent)'
         style={{ display: 'block', cursor: 'crosshair', touchAction: 'none' }}
         onMouseMove={onMove}
         onMouseLeave={onLeave}
+        onTouchStart={onMove}
+        onTouchMove={onMove}
         onClick={onClick}
       >
-        {/* 分区底色 */}
-        <rect x={padL} y={0} width={iw} height={yOf(25)} fill="#dc2626" opacity="0.06" />
-        <rect x={padL} y={yOf(75)} width={iw} height={H - yOf(75)} fill="#16a34a" opacity="0.06" />
-        {/* 参考线：25 / 50 / 75 */}
-        {[25, 50, 75].map((t) => (
-          <line key={t} x1={padL} x2={W - padR} y1={yOf(t)} y2={yOf(t)} stroke="var(--border)" strokeWidth="0.5" strokeDasharray={t === 50 ? '' : '2,2'} />
-        ))}
+        {/* 分区底色：上方 >75 为贪婪红区，下方 <25 为恐惧绿区（严格钳制在画布内） */}
+        {y75 > 0 && <rect x={padL} y={0} width={iw} height={y75} fill="#dc2626" opacity="0.08" />}
+        {y25 < H && <rect x={padL} y={y25} width={iw} height={H - y25} fill="#16a34a" opacity="0.08" />}
+        {/* 参考线：仅绘制落入当前值域内的 25 / 50 / 75 基准线 */}
+        {[25, 50, 75].map((t) => {
+          const yy = yOf(t);
+          if (yy < 4 || yy > H - 4) return null;
+          return (
+            <line key={t} x1={padL} x2={W - padR} y1={yy} y2={yy} stroke="var(--border)" strokeWidth="0.5" strokeDasharray={t === 50 ? '' : '2,2'} />
+          );
+        })}
         <path d={areaPath} fill={color} opacity="0.10" />
         <path d={linePath} fill="none" stroke={color} strokeWidth="1.5" />
         {/* 最低/最高点标记 */}

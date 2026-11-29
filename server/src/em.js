@@ -14,6 +14,33 @@ const HEADERS_SINA = {
   Referer: 'https://finance.sina.com.cn/',
 };
 
+
+// ---------- push2 主机故障转移（2026-11-20：push2 连续 6h+ 失联，push2delay 同 API 可用） ----------
+// delay 集群同 API 契约；A 股盘中实时性实测与 push2 一致（行情快照逐秒对齐）。10 分钟回探一次主源。
+let P2_PIN = null;           // 'push2' | 'push2delay'，None=未定
+let P2_RECHECK = 0;          // 主源回探时间戳
+export function p2Url(pathAndQuery) {
+  if (P2_PIN == null) P2_PIN = 'push2';
+  return `https://${P2_PIN}.eastmoney.com${pathAndQuery}`;
+}
+async function fetchJSONP2(fullUrl, headers, timeoutMs = 8000) {
+  if (Date.now() - P2_RECHECK > 10 * 60_000 && P2_PIN === 'push2delay') {
+    P2_PIN = 'push2'; // 定期回探主源（可能已恢复）
+  }
+  const withHost = () => fullUrl.replace('push2.eastmoney.com', `${P2_PIN}.eastmoney.com`);
+  try {
+    const r = await fetchJSON(withHost(), headers, timeoutMs);
+    P2_RECHECK = Date.now();
+    return r;
+  } catch (e) {
+    if (P2_PIN === 'push2delay') throw e; // 备源也挂
+    console.warn('[p2] push2 失联 → 切 push2delay：', e.message);
+    P2_PIN = 'push2delay';
+    P2_RECHECK = Date.now();
+    return fetchJSON(withHost(), headers, timeoutMs);
+  }
+}
+
 async function fetchText(url, headers, timeoutMs = 8000) {
   let lastErr;
   for (let i = 0; i < 2; i++) {
@@ -79,9 +106,9 @@ export const A_SHARES_FS = 'm:0+t:6,m:0+t:80,m:1+t:2,m:1+t:23';
 // ================= 指数 =================
 async function emIndices() {
   const url =
-    'https://push2.eastmoney.com/api/qt/ulist.np/get?fltt=2&secids=1.000001,0.399001,0.399006,1.000688' +
+    p2Url('/api/qt/ulist.np/get?fltt=2&secids=1.000001,0.399001,0.399006,1.000688') +
     '&fields=f2,f3,f4,f6,f12,f14,f104,f105,f106';
-  const d = await fetchJSON(url, HEADERS_EM);
+  const d = await fetchJSONP2(url, HEADERS_EM);
   const diff = d?.data?.diff || [];
   if (!diff.length) throw new Error('东财指数空响应（软封禁）');
   return diff.map((x) => ({
@@ -120,13 +147,13 @@ export async function getIndices() {
 // ================= 排行榜 =================
 async function emRank(fid, pz = 50) {
   const url =
-    `https://push2.eastmoney.com/api/qt/clist/get?pn=1&pz=${pz}&po=1&np=1&fltt=2&invt=2&fid=${fid}` +
+    p2Url(`/api/qt/clist/get?pn=1&pz=${pz}&po=1&np=1&fltt=2&invt=2&fid=${fid}`) +
     `&fs=${A_SHARES_FS}&fields=f2,f3,f5,f6,f8,f10,f12,f14,f15,f16,f18,f21,f100`;
-  const d = await fetchJSON(url, HEADERS_EM);
+  const d = await fetchJSONP2(url, HEADERS_EM);
   const diff = d?.data?.diff || [];
   if (!diff.length) throw new Error('东财榜单空响应（软封禁）');
   return diff.map((x) => ({
-    code: x.f12, name: x.f14, price: x.f2, pct: x.f3, volume: x.f5, amount: x.f6,
+    code: x.f12, name: x.f14, price: x.f2, pct: x.f3, volume: Number.isFinite(x.f5) ? x.f5 * 100 : null, amount: x.f6,
     turnover: x.f8, volRatio: x.f10, high: x.f15, low: x.f16, prevClose: x.f18,
     floatCap: x.f21, industry: x.f100,
   }));
@@ -176,19 +203,22 @@ export async function getRank(fid, pz = 50) {
 // ================= 自选股快照 =================
 export function codeToSecid(code) {
   const c = String(code).trim();
-  return /^(6|9)/.test(c) ? `1.${c}` : `0.${c}`;
+  // 6/9 为沪市股票，5 为沪市基金/ETF；其余（0/3/1）为深市。
+  return /^(6|9|5)/.test(c) ? `1.${c}` : `0.${c}`;
 }
 
 async function emQuotes(codes) {
   const url =
-    `https://push2.eastmoney.com/api/qt/ulist.np/get?fltt=2&secids=${codes.map(codeToSecid).join(',')}` +
-    '&fields=f2,f3,f4,f5,f6,f8,f10,f12,f14,f15,f16,f18,f21,f100';
-  const d = await fetchJSON(url, HEADERS_EM);
+    p2Url(`/api/qt/ulist.np/get?fltt=2&secids=${codes.map(codeToSecid).join(',')}`) +
+    '&fields=f2,f3,f4,f5,f6,f8,f10,f12,f14,f15,f16,f17,f18,f21,f100';
+  const d = await fetchJSONP2(url, HEADERS_EM);
   const diff = d?.data?.diff || [];
   if (!diff.length) throw new Error('东财快照空响应（软封禁）');
   return diff.map((x) => ({
-    code: x.f12, name: x.f14, price: x.f2, pct: x.f3, change: x.f4, volume: x.f5, amount: x.f6,
-    turnover: x.f8, volRatio: x.f10, high: x.f15, low: x.f16, prevClose: x.f18,
+    code: x.f12, name: x.f14, price: x.f2, pct: x.f3, change: x.f4,
+    volume: Number.isFinite(x.f5) ? x.f5 * 100 : null, amount: x.f6,
+    turnover: x.f8, volRatio: x.f10, high: x.f15, low: x.f16,
+    open: Number.isFinite(x.f17) ? x.f17 : null, prevClose: x.f18,
     floatCap: x.f21, industry: x.f100,
   }));
 }
@@ -197,8 +227,8 @@ async function emQuotes(codes) {
 async function tencentQuotes(codes) {
   const q = codes
     .map((c) => String(c).trim())
-    .filter((c) => /^(0|3|6|9)/.test(c))
-    .map((c) => (/^(6|9)/.test(c) ? 'sh' : 'sz') + c)
+    .filter((c) => /^(0|3|5|6|9)/.test(c))
+    .map((c) => (/^(5|6|9)/.test(c) ? 'sh' : 'sz') + c)
     .join(',');
   if (!q) return codes.map((c) => ({ code: c, name: c, price: null }));
   const txt = await fetchGBK(`https://qt.gtimg.cn/q=${q}`);
@@ -210,7 +240,7 @@ async function tencentQuotes(codes) {
       code: m[2], name: f[1], price: parseFloat(f[3]), change: parseFloat(f[31]),
       pct: parseFloat(f[32]), volume: parseFloat(f[36]) * 100, amount: parseFloat(f[37]) * 1e4,
       turnover: parseFloat(f[38]), volRatio: parseFloat(f[49]),
-      high: parseFloat(f[33]), low: parseFloat(f[34]), prevClose: parseFloat(f[4]),
+      open: parseFloat(f[5]), high: parseFloat(f[33]), low: parseFloat(f[34]), prevClose: parseFloat(f[4]),
       floatCap: parseFloat(f[44]) * 1e8, industry: null,
     });
   }
@@ -220,30 +250,51 @@ async function tencentQuotes(codes) {
 export async function getQuotes(codes) {
   if (!codes.length) return [];
   const r = await withEm('quotes', () => emQuotes(codes), () => tencentQuotes(codes));
-  return r.data;
+  // 停牌股归一（2026-11-17 修）：上游对停牌返回 price=0/high=0/low=0 但 prevClose 有效
+  // （实测 605255 天普股份停牌日：新浪全零 + prevClose 73.82）——原样下发会让全站 46 处
+  // 「现价」显示 0.00(0.00%)，看着像暴跌。回填昨收 + 0% + suspended 标记（前端可徽标停牌）。
+  // sweep 侧本就跳过 price===0 的停牌股（marketBreadth），不受影响。
+  return r.data.map((q) => {
+    const hasPrice = q.price != null && q.price > 0;
+    if (hasPrice || !(q.prevClose > 0)) return q;
+    return {
+      ...q, price: q.prevClose, pct: 0, change: 0,
+      high: q.prevClose, low: q.prevClose, open: q.prevClose,
+      volume: 0, amount: 0, suspended: true,
+    };
+  });
 }
 
 
 // 知名游资/活跃营业部名单（人工整理；席位风格会随时间变化，仅供参考）
+// 席位名归一：东财全称"XX证券股份有限公司YY营业部"与简称"XX证券YY"都能对上 KNOWN_SEATS 的短键
+export function normSeat(name) {
+  return String(name || '').replace(/(股份|有限责任)?有限公司/g, '');
+}
+export function knownSeatOf(name) {
+  const n = normSeat(name);
+  return KNOWN_SEATS.find((k) => n.includes(k.match)) || null;
+}
+
 export const KNOWN_SEATS = [
-  { match: '东方财富拉萨团结路', label: '拉萨天团', style: '散户/量化' },
-  { match: '东方财富拉萨东环路', label: '拉萨天团', style: '散户/量化' },
+  { match: '拉萨团结路', label: '拉萨天团', style: '散户/量化' },
+  { match: '拉萨东环路', label: '拉萨天团', style: '散户/量化' },
   { match: '华鑫证券上海分公司', label: '量化席位', style: '量化' },
   { match: '中金公司上海分公司', label: '中金上海', style: '机构/量化' },
-  { match: '国盛证券宁波桑田路', label: '桑田路', style: '敢死队' },
-  { match: '财通证券杭州上塘路', label: '上塘路', style: '杭州游资' },
-  { match: '中信证券杭州延安路', label: '杭州延安路', style: '老牌游资' },
-  { match: '中国银河绍兴', label: '绍兴帮', style: '敢死队' },
-  { match: '浙商证券绍兴', label: '绍兴帮', style: '敢死队' },
-  { match: '华泰证券厦门厦禾路', label: '厦门帮', style: '敢死队' },
-  { match: '招商证券深圳深南东路', label: '深南东路', style: '深圳游资' },
-  { match: '国泰君安南京太平南路', label: '南京太平南', style: '游资' },
+  { match: '桑田路', label: '桑田路', style: '敢死队' },
+  { match: '上塘路', label: '上塘路', style: '杭州游资' },
+  { match: '杭州延安路', label: '杭州延安路', style: '老牌游资' },
+  { match: '银河绍兴', label: '绍兴帮', style: '敢死队' },
+  { match: '浙商绍兴', label: '绍兴帮', style: '敢死队' },
+  { match: '厦禾路', label: '厦门帮', style: '敢死队' },
+  { match: '深南东路', label: '深南东路', style: '深圳游资' },
+  { match: '太平南路', label: '南京太平南', style: '游资' },
   { match: '高盛高华证券上海浦东', label: '高盛高华', style: '外资' },
   { match: '高盛(中国)证券', label: '高盛中国', style: '外资' },
   { match: '摩根大通证券', label: '摩根大通', style: '外资' },
-  { match: '国泰海通证券上海分公司', label: '国泰海通总部', style: '机构/量化' },
+  { match: '国泰海通上海分公司', label: '国泰海通总部', style: '机构/量化' },
   { match: '开源证券西安', label: '开源西安', style: '活跃席位' },
-  { match: '东方证券杭州龙井路', label: '龙井路', style: '杭州游资' },
+  { match: '龙井路', label: '龙井路', style: '杭州游资' },
 ];
 
 /** 营业部榜单：近一月/近三月净买入 TOP（RPT_BILLBOARD_OPERATEDEPT） */
@@ -264,7 +315,7 @@ export async function getHotMoney(cycle = '01') {
     if (skip.test(seatName)) continue;
     const key = r.OPERATEDEPT_CODE || seatName;
     if (!bySeat.has(key)) {
-      const knownHit = KNOWN_SEATS.find((k) => (r.ORG_NAME || '').includes(k.match) || seatName.includes(k.match));
+      const knownHit = knownSeatOf((r.ORG_NAME || '') + ' ' + seatName);
       bySeat.set(key, {
         seat: seatName,
         known: knownHit ? knownHit.label : null,
@@ -302,31 +353,49 @@ export async function sinaFullSweep(onProgress) {
   const total = parseInt(String(countTxt).replace(/[^0-9]/g, ''), 10) || 5300;
   const pages = Math.ceil(total / 80);
   const rows = [];
-  for (let p = 1; p <= pages; p++) {
-    const txt = await fetchText(
-      `https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/Market_Center.getHQNodeData` +
-        `?page=${p}&num=80&sort=changepercent&asc=0&node=hs_a&symbol=&_s_r_a=page`,
-      HEADERS_SINA
+  const CONC = 4;
+  for (let p = 1; p <= pages; p += CONC) {
+    const chunk = [];
+    for (let k = p; k < p + CONC && k <= pages; k++) chunk.push(k);
+    const batches = await Promise.all(
+      chunk.map(async (pageNo) => {
+        try {
+          const txt = await fetchText(
+            `https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/Market_Center.getHQNodeData` +
+              `?page=${pageNo}&num=80&sort=changepercent&asc=0&node=hs_a&symbol=&_s_r_a=page`,
+            HEADERS_SINA
+          );
+          return JSON.parse(txt) || [];
+        } catch {
+          return null;
+        }
+      })
     );
-    let batch;
-    try {
-      batch = JSON.parse(txt) || [];
-    } catch {
-      break;
+    let anyValid = false;
+    for (const batch of batches) {
+      if (!batch || !batch.length) continue;
+      anyValid = true;
+      for (const x of batch) {
+        if (isBJ(x.code)) continue;
+        // 2026-11-20 修：竞价期 sina changepercent 恒 0（11-05 实测踩坑）→ 撮合价/昨收现算真实竞价涨幅
+        // （push2 停服期间竞价窗回退到本源时，pct 不再是全 0，竞价雷达/存档/一进二不再空转）
+        const _t = parseFloat(x.trade), _s = parseFloat(x.settlement);
+        let _pct = parseFloat(x.changepercent);
+        if ((!Number.isFinite(_pct) || _pct === 0) && Number.isFinite(_t) && Number.isFinite(_s) && _s > 0) {
+          _pct = +((_t / _s - 1) * 100).toFixed(2);
+        }
+        rows.push({
+          code: x.code, name: x.name, price: _t, pct: _pct,
+          open: parseFloat(x.open), high: parseFloat(x.high), low: parseFloat(x.low),
+          prevClose: _s, volume: parseFloat(x.volume), amount: parseFloat(x.amount),
+          turnover: parseFloat(x.turnoverratio), floatCap: parseFloat(x.nmc) * 1e4, isST: /ST/i.test(x.name || ''),
+        });
+      }
     }
-    if (!batch.length) break;
-    for (const x of batch) {
-      if (isBJ(x.code)) continue;
-      rows.push({
-        code: x.code, name: x.name, price: parseFloat(x.trade), pct: parseFloat(x.changepercent),
-        open: parseFloat(x.open), high: parseFloat(x.high), low: parseFloat(x.low),
-        prevClose: parseFloat(x.settlement), volume: parseFloat(x.volume), amount: parseFloat(x.amount),
-        turnover: parseFloat(x.turnoverratio), floatCap: parseFloat(x.nmc) * 1e4, isST: /ST/i.test(x.name || ''),
-      });
-    }
-    onProgress?.(p, pages);
+    if (!anyValid) break;
+    onProgress?.(Math.min(p + CONC - 1, pages), pages);
     if (process.hrtime.bigint() > DEADLINE) { console.warn('[sweep] 90秒时限到，返回部分数据 ' + rows.length + ' 只'); break; }
-    await new Promise((res) => setTimeout(res, 120));
+    await new Promise((res) => setTimeout(res, 100));
   }
   return { rows, ...marketBreadth(rows), updatedAt: Date.now() };
 }
@@ -354,7 +423,7 @@ function marketBreadth(rows) {
 // 9:24 还把 0 候选写进存档 → 9:25 冻结后整页看不到竞价雷达）。
 // 东财 clist 9:15 起就带真实撮合价 f2 / 撮合涨幅 f3 / 撮合金额 f6；按代码 f12 排序保证翻页稳定。
 // 注意：f5 量单位是手，×100 对齐新浪/历史日线的股口径，竞价量强度（量/5日均量）才正确。
-const EM_SWEEP_FIELDS = 'f2,f3,f5,f6,f8,f12,f14,f15,f16,f17,f18,f21';
+const EM_SWEEP_FIELDS = 'f2,f3,f5,f6,f8,f10,f12,f14,f15,f16,f17,f18,f21,f100';
 export async function emFullSweep(onProgress) {
   const DEADLINE = process.hrtime.bigint() + 90_000_000_000n; // 总时限：超时返回已抓部分（部分数据也够用）
   const rows = [];
@@ -362,8 +431,8 @@ export async function emFullSweep(onProgress) {
   for (let p = 1; p <= 80; p++) {
     let diff = null;
     try {
-      const d = await fetchJSON(
-        `https://push2.eastmoney.com/api/qt/clist/get?pn=${p}&pz=100&po=0&np=1&fltt=2&invt=2&fid=f12` +
+      const d = await fetchJSONP2(
+        p2Url(`/api/qt/clist/get?pn=${p}&pz=100&po=0&np=1&fltt=2&invt=2&fid=f12`) +
           `&fs=${A_SHARES_FS}&fields=${EM_SWEEP_FIELDS}`,
         HEADERS_EM
       );
@@ -379,7 +448,10 @@ export async function emFullSweep(onProgress) {
         code: String(x.f12), name: x.f14, price: x.f2, pct: x.f3,
         open: num(x.f17), high: num(x.f15), low: num(x.f16),
         prevClose: num(x.f18), volume: num(x.f5) * 100, amount: num(x.f6),
-        turnover: num(x.f8), floatCap: num(x.f21), isST: /ST/i.test(x.f14 || ''),
+        turnover: num(x.f8), volRatio: Number.isFinite(x.f10) ? x.f10 : null, floatCap: num(x.f21), isST: /ST/i.test(x.f14 || ''),
+        // 2026-11-19 修：补 f100 行业——此前缺字段，尾盘选股 cool 档按行业 Top6 过滤时
+        // `ind=''` 永不在 Top6 → 连续 cool 日产出 0 候选、存档断流（11-13~11-18）
+        industry: x.f100 || null,
       });
     }
     onProgress?.(p, Math.ceil((total || 5300) / 100));

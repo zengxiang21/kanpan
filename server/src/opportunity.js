@@ -3,7 +3,7 @@
 // 不用在复盘页、竞价雷达、市场扫描、操作手册之间来回跳。
 //
 // 机会分 = 基础分（首板/连板质量）+ 主线加成（昨日复盘 go 方向）+ 竞价验证
-//         （方向强度 + 个股高开档位）+ 环境/周期加成
+//         （方向强度 + 个股高开档位 + 竞价排雷否决）+ 信号源近期ROI动态加权 + 环境/周期加成
 import { resolveYesterdayPlan } from './reviewfinal.js';
 import { classifyPick } from './emotiontype.js';
 import { buildLianbanPicks } from './lianban.js';
@@ -13,15 +13,12 @@ import { buildDecision } from './decision.js';
 import { gateRows } from './riskgate.js';
 import { getPlanCache } from './plancache.js';
 import { scanAll } from './scan.js';
+import { auctionVeto } from './auctionverdict.js';
+import { getSignalFeedbackBonus } from './signals.js';
+import { computeCyq, computeStockGene, buildBullBearCase } from './stockgene.js';
 
-// 输出条数：机会榜是「一屏选票」，宁缺毋滥。历史上 8 只一屏放不下且稀释注意力，
-// 2026-11-11 按用户要求收紧到 3 只（与首板优选 3 方向 × 3 只、竞价结论口径一致）；
-// 完整候选数通过 totalCandidates 透出，前端显示「候选 N 只 · 取前 3」。
 const TOP_N = 3;
 
-/** 买入提示：按竞价高开档位 + 板数给可执行动作。
- *  freeze 时全站决策禁止出手，改为观察提示，绝不下达买入/仓位/止损指令；
- *  cool 时只给低吸口径，不下打板/追高指令。 */
 function buyHint(c, decision) {
   if (!decision.allowBuy) {
     return { buy: `观察池 · 全站决策【${decision.action}】，今日不执行买入`, position: null, stop: null, observeOnly: true };
@@ -45,33 +42,21 @@ function buyHint(c, decision) {
   return { buy: '竞价后验证：高开 2-5% 承接健康再上，一字不追', position: pos, stop: '-3% 或破分时均价' };
 }
 
-/**
- * 今日机会榜
- * @param {object} state 服务端 state
- * @param {object} auction 竞价雷达结果（rows/directions/mode），可为空
- */
 export function buildOpportunity(state, auction) {
-  // 1) 昨日复盘主线（go 方向 + 分数 + 理由）
-  // P0-B：昨日主线必须来自 T-1 定稿复盘，不再用 T 日实时盘面冒充。
   const anchor = resolveYesterdayPlan(state);
   const plan = anchor.plan;
   const goDirs = new Map((plan?.directions?.go || []).map((g) => [g.direction, g]));
 
-  // 2) 今日竞价验证
   const aDirs = auction?.directions || [];
   const rowsByCode = new Map((auction?.rows || []).map((r) => [String(r.code), r]));
-  // 复盘方向（细分名）与竞价方向（门类名）是两套分类，按字符串永远匹配不上。
-  // 这里按同批涨停股的两套标签共现建立桥接，详见 directionkey.js。
   const { co, detail, paired, total } = buildDirectionBridge(state);
 
-  // 3) 候选池：首板优选 + 连板候选 + 竞价强票（按 code 合并去重）
   const cands = new Map();
   const add = (code, name, direction, base, source, reasons, lianban) => {
     const k = String(code);
     const c = cands.get(k) || { code: k, name, direction, baseScore: 0, sources: [], reasons: [], lianban: lianban || 1 };
     c.baseScore = Math.max(c.baseScore, base || 0);
     if (!c.sources.includes(source)) c.sources.push(source);
-    // 基础理由只留 3 条，把位置让给「主线/竞价验证/高开档位」等机会上下文
     for (const r of (reasons || []).slice(0, 3)) if (c.reasons.length < 3 && !c.reasons.includes(r)) c.reasons.push(r);
     if ((lianban || 1) > (c.lianban || 1)) c.lianban = lianban;
     cands.set(k, c);
@@ -89,14 +74,10 @@ export function buildOpportunity(state, auction) {
       add(x.code, x.name, x.industry, x.score, x.kind || '连板候选', x.parts || x.reasons || [], x.lianban);
     }
   } catch { /* 连板数据异常不阻塞榜单 */ }
-  // 竞价强票：始终参与合并（与首板/连板同票时叠加来源与竞价数据，不覆盖基础分）
   for (const r of auction?.rows || []) {
     add(r.code, r.name, r.direction, 50, '竞价强票', [`竞价高开 ${r.gap != null ? (+r.gap).toFixed(1) : '—'}%`], r.lianban);
   }
 
-  // 形态选股：把 /api/scan 的五种形态（放量突破/缩量回踩/沿着均线小阳/堆量/起爆点）并入候选池。
-  // 这些票已经过「量价形态 + 评分」筛选；进入机会榜后再按「昨日主线方向 + 今日竞价验证 + 高开档位」加分，
-  // 即「根据竞价结果筛选可操作票」。复用 plancache 的 60 秒扫描缓存，避免每次 10 秒轮询都全市场重扫。
   try {
     const cached = getPlanCache();
     const scan = cached?.scan || (state.marketSweep ? scanAll(state.marketSweep) : null);
@@ -121,11 +102,12 @@ export function buildOpportunity(state, auction) {
     }
   } catch { /* 形态扫描异常不阻塞榜单 */ }
 
-  // 4) 综合机会分（机会上下文理由优先展示，基础理由兜底）
-  // 档位与出手许可一律取自全站唯一决策引擎，避免候选票给出与结论相反的买入指令。
   const decision = buildDecision(state);
   const envLevel = decision.level;
   const cycle = decision.cycle || state?.tick?.cycleStage || null;
+  const sweepByCode = new Map((state?.marketSweep?.rows || []).map((r) => [String(r.code), r]));
+  const { sourceBonus, typeBonus } = getSignalFeedbackBonus();
+
   const list = [...cands.values()].map((c) => {
     let score = c.baseScore;
     const ctxReasons = [];
@@ -144,37 +126,127 @@ export function buildOpportunity(state, auction) {
       ctxReasons.push(`竞价验证：${ad.count} 只 · 强度 ${ad.strength}（第 ${rank} 强方向）${via}`);
     }
 
+    // 优先取 auction.rows 竞价数据；仅在真实竞价/盘中时段且价格有效(>0)时才用 marketSweep 回填，
+    // 严格剔除 |gap| > 31% 的异常值（彻底杜绝 9:25:06 撮合未完成 price=0 造成的 -100% 假缺口）
     const r = rowsByCode.get(c.code);
-    if (r?.gap != null && Number.isFinite(+r.gap)) {
-      c.auctionGap = +r.gap;
+    const sw = sweepByCode.get(c.code);
+    const validGap = (v) => v != null && Number.isFinite(+v) && Math.abs(+v) <= 31;
+    const livePhase = auction?.mode === 'auction' || state?.tick?.phase === 'open' || state?.tick?.phase === 'auction' || state?.tick?.phase === 'auction_end';
+    if (validGap(r?.gap)) {
+      c.auctionGap = +Number(r.gap).toFixed(2);
+    } else if (sw && livePhase) {
+      if (sw.open > 0 && sw.prevClose > 0) {
+        const g = +(((sw.open - sw.prevClose) / sw.prevClose) * 100).toFixed(2);
+        if (validGap(g)) c.auctionGap = g;
+      } else if (auction?.mode === 'auction' && sw.price > 0 && validGap(sw.pct)) {
+        c.auctionGap = +Number(sw.pct).toFixed(2);
+      }
+    }
+    const openTurnoverPct = r?.openTurnoverPct ?? (
+      r?.amount && sw?.floatCap > 0 ? +((r.amount / sw.floatCap) * 100).toFixed(2) : null
+    );
+
+    if (c.auctionGap != null && Number.isFinite(c.auctionGap)) {
       if (c.auctionGap >= 7) { score -= 12; ctxReasons.push(`竞价高开 ${c.auctionGap.toFixed(1)}% 一字，买不进`); }
       else if (c.auctionGap >= 2) { score += 15; ctxReasons.push(`竞价高开 ${c.auctionGap.toFixed(1)}% 承接健康`); }
       else if (c.auctionGap >= 0) { score += 5; }
+      else if (c.auctionGap <= -2) { score -= 10; ctxReasons.push(`竞价低开 ${c.auctionGap.toFixed(1)}% 偏弱`); }
+    }
+
+    // 强制过 auctionVeto 竞价排雷（高开无承接 / 未越昨日实体 / 9:20后撤单瀑布 / 板块独苗活口）
+    let auctionCross = false;
+    let vetoRisks = [];
+    if (aDirs.length && (r || c.auctionGap != null)) {
+      const vetoRow = r || {
+        code: c.code,
+        direction: hit?.dir?.direction || c.direction,
+        gap: c.auctionGap,
+        openTurnoverPct,
+        lianban: c.lianban || 1,
+      };
+      const veto = auctionVeto(vetoRow, aDirs);
+      vetoRisks = veto.risks || [];
+      if (veto.crossRisk) {
+        auctionCross = true;
+        score -= 25;
+        if (veto.risks[0]) ctxReasons.push(`✗ 竞价排雷：${veto.risks[0]}`);
+      } else if (veto.crossSector && !go && !verified) {
+        auctionCross = true;
+        score -= 18;
+        ctxReasons.push(`✗ ${veto.sector.label}（${veto.sector.direction}）`);
+      }
+    }
+
+    const emotionType = classifyPick({ ...c, verified }).type;
+
+    // 信号源 ROI 动态反馈调权
+    let roiDelta = 0;
+    for (const src of c.sources || []) {
+      if (sourceBonus[src]) roiDelta += sourceBonus[src];
+    }
+    if (typeBonus[emotionType]) roiDelta += Math.round(typeBonus[emotionType] * 0.6);
+    roiDelta = Math.max(-8, Math.min(10, roiDelta));
+    if (roiDelta !== 0) {
+      score += roiDelta;
+      if (roiDelta >= 4) ctxReasons.push(`近期高胜率策略加成 +${roiDelta}分`);
+    }
+
+    // ── CYQ 筹码分布（获利盘比例 + 90%集中度 + 上方套牢盘）+ 历史 160 日股性记忆因子 ──
+    const cyq = computeCyq(c.code, sw?.price, sw?.floatCap);
+    const gene = computeStockGene(c.code);
+    if (cyq?.chipScoreDelta) {
+      score += Math.round(cyq.chipScoreDelta * 0.75);
+      if (cyq.chipScoreDelta >= 6) ctxReasons.push(`筹码：${cyq.chipLabel}（获利盘${cyq.winnerPct}%·集中度${cyq.concentration90}%）`);
+      else if (cyq.chipScoreDelta <= -6) ctxReasons.push(`⚠️ 筹码：${cyq.chipLabel}（上方套牢盘${cyq.overheadTrapPct}%）`);
+    }
+    if (gene?.geneScoreDelta) {
+      score += Math.round(gene.geneScoreDelta * 0.75);
+      if (gene.geneScoreDelta >= 6) ctxReasons.push(`股性：${gene.geneLabel}（封成率${gene.sealSuccessRate}%·次日均溢价+${gene.avgNextOpenPremium}%）`);
+      else if (gene.geneScoreDelta <= -6) ctxReasons.push(`⚠️ 股性：${gene.geneLabel}（历史封成率仅${gene.sealSuccessRate}%）`);
     }
 
     if (envLevel === 'hot') score += 10;
     else if (envLevel === 'warm') score += 6;
     if (cycle === '发酵' || cycle === '高潮') score += 8;
 
-    return {
+    const rowOut = {
       code: c.code, name: c.name, direction: c.direction,
       lianban: c.lianban || 1,
       sources: c.sources,
       baseScore: c.baseScore,
       auctionGap: c.auctionGap ?? null,
+      openTurnoverPct,
+      auctionCross,
       verified,
-      emotionType: classifyPick({ ...c, verified }).type,
+      emotionType,
       score: Math.max(0, Math.round(score)),
       reasons: [...ctxReasons, ...c.reasons].slice(0, 5),
       buy: buyHint(c, decision),
       observeOnly: !decision.allowBuy,
+      cyq: cyq ? {
+        winnerPct: cyq.winnerPct,
+        avgCost: cyq.avgCost,
+        concentration90: cyq.concentration90,
+        overheadTrapPct: cyq.overheadTrapPct,
+        chipLabel: cyq.chipLabel,
+      } : null,
+      gene: gene ? {
+        touchCount: gene.touchCount,
+        sealSuccessRate: gene.sealSuccessRate,
+        avgNextOpenPremium: gene.avgNextOpenPremium,
+        geneLabel: gene.geneLabel,
+      } : null,
     };
+    const { bullCase, bearCase } = buildBullBearCase(rowOut, cyq, gene, { sectorCount: hit?.dir?.count ?? null, vetoRisks });
+    rowOut.bullCase = bullCase;
+    rowOut.bearCase = bearCase;
+    return rowOut;
   });
 
-  // 统一避雷：ST/退市/业绩暴雷/新闻严重风险 直接出局（warn 的保留但标注）
+  // 统一避雷 + 优先排入未触发竞价排雷（!auctionCross）的优质票
   const gated = gateRows(list);
   const list2 = gated.safe.concat(gated.warned);
-  list2.sort((a, b) => b.score - a.score);
+  list2.sort((a, b) => (Number(a.auctionCross) - Number(b.auctionCross)) || (b.score - a.score));
 
   return {
     ok: list.length > 0,
@@ -187,7 +259,6 @@ export function buildOpportunity(state, auction) {
       return {
         direction: g.direction, score: g.score,
         reasons: (g.reasons || []).slice(0, 2),
-        // 前端「昨日主线 × 今日竞价验证」直接读这里，不再自己做字符串匹配
         verification: hit ? {
           verified: true, via: hit.via, bridgedTo: hit.long || null,
           hits: hit.hits || null, count: hit.dir.count, strength: hit.dir.strength,
@@ -205,7 +276,7 @@ export function buildOpportunity(state, auction) {
       allowBuy: decision.allowBuy, vetoes: decision.vetoes, headline: decision.headline,
     },
     note: list.length
-      ? `机会分 = 基础分（首板/连板质量）+ 主线加成（昨日复盘 go 方向 +20）+ 竞价验证（方向强度 + 高开档位）+ 环境周期加成。${auction?.mode === 'auction' ? '竞价实时口径。' : '盘前预演口径：竞价 9:25 定稿后自动替换为真实高开与方向强度。'}${decision.allowBuy ? `全站决策【${decision.action}】，单票不超过 ${decision.maxPosition}。` : `全站决策【${decision.action}】：本榜为观察池，不下达买入指令。`}打板有炸板风险。`
+      ? `机会分 = 基础分（首板/连板质量）+ 主线加成（昨日复盘 go 方向 +20）+ 竞价验证（方向强度 + 高开档位 + 竞价排雷否决）+ 信号源ROI自适应加权。${auction?.mode === 'auction' ? '竞价实时口径。' : '盘前预演口径：竞价 9:25 定稿后自动替换为真实高开与方向强度。'}${decision.allowBuy ? `全站决策【${decision.action}】，单票不超过 ${decision.maxPosition}。` : `全站决策【${decision.action}】：本榜为观察池，不下达买入指令。`}打板有炸板风险。`
       : '暂无候选（等涨停池/竞价数据；交易日 9:15 后竞价候选进入榜单）',
   };
 }

@@ -71,6 +71,34 @@ export default function DabanPage({ onOpenStock }) {
         ) : <div className="empty">{d.inWindow ? '窗口内暂无票触发 L/G 信号（结构闸池已就绪，等待拉升）' : '盘中信号在 09:31–10:30 自动激活（当前非交易窗，仅展示盘前结构闸池）'}</div>}
       </div>
 
+      {/* 盘中实时 · 同题材 20cm/30cm 龙头（从竞价雷达拆分至此，严格对应盘中实时行情） */}
+      {(d.crossBoard || []).length > 0 && (
+        <div className="panel" style={{ marginBottom: 12, borderColor: 'var(--up)' }}>
+          <h3>⚡ 盘中实时 · 同题材 20cm/30cm 龙头<span className="page-tag">按主线方向实时追踪高弹性龙头 · 15秒刷新</span></h3>
+          {(d.crossBoard || []).map((x) => (
+            <div key={x.direction} style={{ marginBottom: 8 }}>
+              <div className="muted" style={{ fontSize: 11, marginBottom: 4 }}>
+                <b>第{x.dirRank}强 {x.direction}</b>（{x.dirCount}只 · {x.dirTopBoard}带领 {x.dirTop || '-'}）— {x.reason}
+              </div>
+              <div className="us-grid">
+                {x.leaders.map((l) => (
+                  <button className="us-card dir-btn" key={l.code} onClick={() => onOpenStock?.(l.code, l.name)} title={`${l.board} · 点击看K线`}>
+                    <div className="us-head">
+                      <b>{l.name}</b>
+                      <span className={`bold ${l.pct > 0 ? 'up' : l.pct < 0 ? 'down' : ''}`}>{l.pct > 0 ? '+' : ''}{l.pct}%</span>
+                    </div>
+                    <div className="muted" style={{ fontSize: 11 }}>
+                      <em className="lb lb-high" style={{ marginRight: 4 }}>{l.board}</em>
+                      {l.amountYi != null ? ` 额${l.amountYi}亿` : ''}{l.volRatio != null ? ` · 量比${l.volRatio}` : ''}{l.turnover != null ? ` · 换手${(+l.turnover).toFixed(1)}%` : ''}
+                    </div>
+                  </button>
+                ))}
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+
       <div className="panel" style={{ marginBottom: 12 }}>
         <h3>🧱 结构闸候选池（盘前，4项≥3）<span className="page-tag">行业非前3 · 近20炸板≤1 · 昨日量比0.55–2.2 · 连跌≥3</span></h3>
         <div style={{ display: 'flex', gap: 6, marginBottom: 8 }}>

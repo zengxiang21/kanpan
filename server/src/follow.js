@@ -1,6 +1,7 @@
 // 共享选票逻辑：方向内龙头排序 + 一字防坑式跟随强票（playbook 场景B 与
 // 竞价结论的最强方向共用，保证两处口径一致）
 import { industryOf } from './industries.js';
+import { VOL_STRONG } from './auctionrule.js';
 
 /** 竞价高开档位（竞价雷达/手册同口径） */
 export function gapTier(gap) {
@@ -69,7 +70,7 @@ function scoreFollowStock(r, ctx) {
     reasons.push(`今日 ${r.firstSeal.slice(0, 5)} 封板 · 封单 ${yi.toFixed(2)} 亿`);
   }
 
-  if (r.auctionVolRatio != null && r.auctionVolRatio >= 3) { score += 5; reasons.push(`竞价量比 ${r.auctionVolRatio}x`); }
+  if (r.auctionVolRatio != null && r.auctionVolRatio >= VOL_STRONG) { score += 5; reasons.push(`竞价量强度 ${(r.auctionVolRatio * 100).toFixed(1)}%`); }
   if (r.lhb) { score += 6; reasons.push('昨日龙虎榜，资金留痕'); }
   if (r.direction && ctx.hotDirs?.has(r.direction)) { score += 6; reasons.push(`${r.direction} 今日最强方向`); }
 

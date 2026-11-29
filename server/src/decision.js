@@ -13,6 +13,7 @@ import { buildLeaderPool } from './leaderpool.js';
 
 export const LEVEL_META = {
   freeze: { label: '空仓观望', action: '空仓观望', maxPosition: '0 成', play: '看盘学习，不参与', allowBuy: false },
+  probe:  { label: '破冰试错', action: '破冰试错', maxPosition: '1 成', play: '冰点溢价转正破局：仅1成极轻仓试错一进二强爆量或卡位首板，不追高位', allowBuy: true, buyStyle: 'lowonly' },
   cool:   { label: '只看低吸', action: '只看低吸', maxPosition: '1 成', play: '强势股缩量回踩低吸，不打板', allowBuy: true, buyStyle: 'lowonly' },
   warm:   { label: '轻仓试错', action: '轻仓试错', maxPosition: '3-5 成', play: '主线内打首板或低吸', allowBuy: true },
   hot:    { label: '重仓出击', action: '重仓出击', maxPosition: '5-8 成', play: '可上主线龙头', allowBuy: true },
@@ -62,27 +63,48 @@ export function buildDecision(state, opts = {}) {
   if (cycle === '退潮' || cycle === '冰点') vetoes.push(`情绪周期【${cycle}】`);
   if (score != null && score < 30) vetoes.push('环境评分低于 30（明显亏钱效应）');
 
+  // 冰点破局试错豁免（Ice-Break Probe）：
+  // 超短最赚钱的买点往往出现在「冰点次日弱转强 / 昨板溢价转正」时刻。
+  // 当周期虽处冰点（且非总龙头刚断板的退潮杀跌），但同时满足：
+  //   ① 昨日涨停今日平均溢价 >= +0.8% 且翻红率 >= 55%
+  //   ② 跌停家数 < 10（恐慌已止住）
+  //   ③ 环境总分 >= 35
+  // 解锁为 cool（破冰试错档，1成仓位只做一进二强爆量或首板，不锁死 0 仓位）。
+  const premAvg = t.premium?.avg ?? null;
+  const premRed = t.premium?.redRate ?? 0;
+  const dtCount = t.dtCount ?? 0;
+  const iceBreak = !chiefBroken
+    && cycle === '冰点'
+    && premAvg != null && premAvg >= 0.8
+    && premRed >= 55
+    && dtCount < 10
+    && (score == null || score >= 35);
+
   let level;
-  if (vetoes.length) level = 'freeze';
+  if (iceBreak) level = 'cool';
+  else if (vetoes.length) level = 'freeze';
   else if (baseLevel === 'hot' && (cycle === '发酵' || cycle === '高潮')) level = 'hot';
   else level = baseLevel;
 
-  const meta = LEVEL_META[level] || LEVEL_META.cool;
+  const meta = iceBreak ? LEVEL_META.probe : (LEVEL_META[level] || LEVEL_META.cool);
   const ready = score != null;
   const scoreText = ready ? `评分 ${score}（${env.label || ''}）` : '环境评分尚未就绪';
   const headline = !ready
     ? `行情数据加载中，暂按【${meta.action}】保守处理，不追高、不打板、不重仓。`
-    : level === 'freeze'
-      ? `今天空仓观望：${vetoes[0] || '环境不支持'}，${scoreText}。等新周期信号。`
-      : level === 'hot'
-        ? `今天可重仓：${scoreText} + 周期【${cycle}】，${meta.play}。`
-        : level === 'cool'
-          ? `今天只看低吸不打板：${scoreText}，${meta.play}，${meta.maxPosition}以内。`
-          : `今天轻仓试错：${scoreText}，${meta.play}，${meta.maxPosition}以内。`;
+    : iceBreak
+      ? `破冰试错窗口：虽处【冰点】但昨板溢价转正（+${premAvg}% · 红盘率${premRed}%）且跌停收敛（${dtCount}只），解锁 1 成仓位试错卡位首板/一进二。`
+      : level === 'freeze'
+        ? `今天空仓观望：${vetoes[0] || '环境不支持'}，${scoreText}。等新周期信号。`
+        : level === 'hot'
+          ? `今天可重仓：${scoreText} + 周期【${cycle}】，${meta.play}。`
+          : level === 'cool'
+            ? `今天只看低吸不打板：${scoreText}，${meta.play}，${meta.maxPosition}以内。`
+            : `今天轻仓试错：${scoreText}，${meta.play}，${meta.maxPosition}以内。`;
 
   const value = {
     level,
     baseLevel,
+    iceBreak,
     downgraded: level !== baseLevel,
     label: meta.label,
     action: meta.action,

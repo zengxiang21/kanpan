@@ -3,6 +3,7 @@
 // 补涨逻辑：涨停股里挑【量比最低 + 行业最冷】的（还没被资金关注的才有空间）；14:50 挂涨停价买、次日集合竞价卖
 import { historyState } from './history.js';
 import { buildVolRatioMap, volMetricOf } from './volmetrics.js';
+import { riskOf } from './riskgate.js';
 
 function limitRate(code) { const c = String(code); return (c.startsWith('30') || c.startsWith('68')) ? 0.2 : 0.1; }
 
@@ -15,8 +16,8 @@ export function buildTailDaban(state) {
   const cand = [];
   for (const r of rows) {
     const rate = limitRate(r.code);
-    // F1 涨停 + F4 成交额>0.2亿 + 剔 ST/北交所
-    if (!(Number.isFinite(r.pct) && r.pct >= rate * 100 - 0.3 && Number.isFinite(r.price) && r.price >= 2 && r.amount >= 0.2e8 && !r.isST && !String(r.code).startsWith('8') && !String(r.code).startsWith('4'))) continue;
+    // F1 涨停 + F4 成交额>0.2亿 + 剔 ST/北交所/统一避雷
+    if (!(Number.isFinite(r.pct) && r.pct >= rate * 100 - 0.3 && Number.isFinite(r.price) && r.price >= 2 && r.amount >= 0.2e8 && !r.isST && !riskOf(r).pass && !/^(4|8|92)/.test(String(r.code)))) continue;
     if (!(r.prevClose > 0 && r.high != null && r.low != null)) continue;
     const amp = (r.high - r.low) / r.prevClose;
     // F2 振幅<8% + F3 非一字（振幅≥0.5% 才有日内波动/可买入，纯一字排除）

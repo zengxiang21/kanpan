@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { fetchGBK } from './em.js';
+import { buildIntradaySnapshot } from './etfflow.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SHARES_FILE = path.join(__dirname, '..', 'data', 'natflow-shares.json');
@@ -29,30 +30,172 @@ const REFERENCE_URLS = [
   'https://raw.githubusercontent.com/wwww1998/national-team-etf-flow/main/_etf_shares_cache.json',
   'https://raw.githubusercontent.com/wwww1998/national-team-etf-flow/master/_etf_shares_cache.json',
 ];
+// 官方交易所直连份额抓取（2026-11-26：摆脱对第三方 GitHub Actions 断更/漏票的单一依赖）
+// 上交所：单次请求拿到全市场 ETF 份额（TOT_VOL 单位万份 → ×10000）
+async function fetchSseSharesByDate(dateIso) {
+  const url = `https://query.sse.com.cn/commonQuery.do?sqlId=COMMON_SSE_ZQPZ_ETFZL_XXPL_ETFGM_SEARCH_L&STAT_DATE=${dateIso}&isPagination=true&pageHelp.pageSize=2000&pageHelp.pageNo=1`;
+  const r = await fetch(url, {
+    headers: { Referer: 'https://www.sse.com.cn/', 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/126.0' },
+    signal: AbortSignal.timeout(12000),
+  });
+  if (!r.ok) return null;
+  const j = await r.json();
+  const rows = j?.pageHelp?.data || j?.result || [];
+  if (!Array.isArray(rows) || !rows.length) return null;
+  const map = {};
+  for (const x of rows) {
+    const code = String(x.SEC_CODE || '').trim();
+    const volWan = parseFloat(String(x.TOT_VOL || '').replace(/,/g, ''));
+    if (/^\d{6}$/.test(code) && Number.isFinite(volWan) && volWan > 0) {
+      map[code] = Math.round(volWan * 10000);
+    }
+  }
+  return Object.keys(map).length > 50 ? map : null;
+}
+
+// 深交所：按标的精确查当日最新份额（dqgm 单位万份 → ×10000；subname 为真实最新交易日 YYYY-MM-DD）
+async function fetchSzseLatestShares(szCodes) {
+  const headers = {
+    Referer: 'https://www.szse.cn/market/product/list/etfList/index.html',
+    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/126.0',
+  };
+  const map = {};
+  let latestIso = '';
+  let idx = 0;
+  const worker = async () => {
+    while (idx < szCodes.length) {
+      const code = szCodes[idx++];
+      try {
+        const u = `https://www.szse.cn/api/report/ShowReport/data?SHOWTYPE=JSON&CATALOGID=1945&TABKEY=tab1&txtQueryKeyAndJC=${code}`;
+        const j = await fetch(u, { headers, signal: AbortSignal.timeout(10000) }).then((r) => r.json());
+        const sub = String(j?.[0]?.metadata?.subname || '').trim();
+        const rows = j?.[0]?.data || [];
+        const hit = rows.find((x) => String(x.sys_key || '').includes(code));
+        if (hit && /^\d{4}-\d{2}-\d{2}$/.test(sub)) {
+          const volWan = parseFloat(String(hit.dqgm || '').replace(/,/g, ''));
+          if (Number.isFinite(volWan) && volWan > 0) {
+            if (!latestIso || sub > latestIso) latestIso = sub;
+            map[code] = { shares: Math.round(volWan * 10000), date: sub };
+          }
+        }
+      } catch { /* 单只失败跳过 */ }
+    }
+  };
+  await Promise.all([worker(), worker(), worker(), worker()]);
+  if (!latestIso) return null;
+  const out = {};
+  for (const [c, v] of Object.entries(map)) {
+    if (v.date === latestIso) out[c] = v.shares;
+  }
+  return { dateIso: latestIso, dateKey: latestIso.replace(/-/g, ''), map: out };
+}
+
 let sharesRefreshing = false;
 export async function refreshSharesCache() {
   if (sharesRefreshing) return { ok: false, reason: 'busy' };
   sharesRefreshing = true;
   try {
-    let remote = null;
-    for (const u of REFERENCE_URLS) {
-      try {
-        const t = await fetch(u, { signal: AbortSignal.timeout(15000), headers: { 'User-Agent': 'Mozilla/5.0' } }).then((r) => r.text());
-        const j = JSON.parse(t);
-        if (j && j.shares && Object.keys(j.shares).length > 100) { remote = j; break; }
-      } catch { /* 下一个源 */ }
-    }
-    if (!remote) return { ok: false, reason: 'fetch-failed' };
     const local = JSON.parse(fs.readFileSync(SHARES_FILE, 'utf8'));
     const localLast = Object.keys(local.shares || {}).sort().at(-1) || '';
-    const remoteLast = Object.keys(remote.shares).sort().at(-1) || '';
-    if (remoteLast <= localLast) return { ok: true, updated: false, lastDate: localLast };
-    const merged = { ...local.shares, ...remote.shares }; // 远端为准，本地独有日期保留
-    const out = { shares: merged, deep_start: remote.deep_start ?? local.deep_start, trade_days: remote.trade_days ?? local.trade_days, hist_done: remote.hist_done ?? local.hist_done };
+    let merged = { ...(local.shares || {}) };
+    let changed = false;
+    let remoteMeta = {};
+
+    // ① 先合并参考站 GitHub 缓存（若有更新）
+    for (const u of REFERENCE_URLS) {
+      try {
+        const t = await fetch(u, { signal: AbortSignal.timeout(12000), headers: { 'User-Agent': 'Mozilla/5.0' } }).then((r) => r.text());
+        const j = JSON.parse(t);
+        if (j && j.shares && Object.keys(j.shares).length > 100) {
+          const remoteLast = Object.keys(j.shares).sort().at(-1) || '';
+          remoteMeta = { deep_start: j.deep_start, trade_days: j.trade_days, hist_done: j.hist_done };
+          if (remoteLast > localLast) {
+            merged = { ...merged, ...j.shares };
+            changed = true;
+          }
+          break;
+        }
+      } catch { /* 下一个源 */ }
+    }
+
+    // ② 构建标准 35 只宽基 ETF 代码池（取近 5 个交易日并集，防止上游某天漏抓）
+    const recentDays = Object.keys(merged).sort().slice(-5);
+    const codePool = new Set();
+    for (const d of recentDays) for (const c of Object.keys(merged[d] || {})) codePool.add(c);
+    const shCodes = [...codePool].filter((c) => c.startsWith('5'));
+    const szCodes = [...codePool].filter((c) => !c.startsWith('5'));
+
+    // ③ 官方沪深交易所直连补齐：先查深交所最新交易日，再查同日上交所，双边达标则写入最新交易日
+    try {
+      const szRes = szCodes.length ? await fetchSzseLatestShares(szCodes) : null;
+      if (szRes && Object.keys(szRes.map).length >= Math.floor(szCodes.length * 0.8)) {
+        const sseMap = await fetchSseSharesByDate(szRes.dateIso);
+        const dayObj = { ...(merged[szRes.dateKey] || {}) };
+        let shOk = 0;
+        for (const c of shCodes) {
+          if (sseMap && sseMap[c] > 0) { dayObj[c] = sseMap[c]; shOk++; }
+        }
+        let szOk = 0;
+        for (const c of szCodes) {
+          if (szRes.map[c] > 0) { dayObj[c] = szRes.map[c]; szOk++; }
+        }
+        if (shOk >= Math.floor(shCodes.length * 0.8) && szOk >= Math.floor(szCodes.length * 0.8)) {
+          const prevDayObj = merged[szRes.dateKey] || {};
+          const prevCount = Object.keys(prevDayObj).length;
+          if (!merged[szRes.dateKey] || Object.keys(dayObj).length > prevCount) {
+            merged[szRes.dateKey] = dayObj;
+            changed = true;
+            console.log(`[natflow] 官方交易所直连补齐 ${szRes.dateKey}：沪 ${shOk}/${shCodes.length} · 深 ${szOk}/${szCodes.length}`);
+          }
+        }
+      }
+      // 校准近 5 个交易日的全部上交所 ETF（不仅补漏，还覆盖上游 wwww1998 偶尔写入陈旧/错误份额的问题，
+      // 如 20261124 上游 510330/588000 等 13 只与上交所官方结算份额偏差达数亿份）
+      const checkDays = Object.keys(merged).sort().slice(-5);
+      for (const dk of checkDays) {
+        const iso = `${dk.slice(0, 4)}-${dk.slice(4, 6)}-${dk.slice(6, 8)}`;
+        const sseMap = await fetchSseSharesByDate(iso);
+        if (sseMap) {
+          let fixed = 0;
+          for (const c of shCodes) {
+            const off = sseMap[c];
+            if (!(off > 0)) continue;
+            const cur = merged[dk]?.[c];
+            if (cur == null || Math.abs(off - cur) > Math.max(10000, off * 0.0002)) {
+              merged[dk][c] = off;
+              fixed++;
+            }
+          }
+          if (fixed > 0) {
+            changed = true;
+            console.log(`[natflow] 上交所官方份额校准 ${dk}：更新 ${fixed} 只`);
+          }
+        }
+      }
+    } catch (e) {
+      console.warn('[natflow] 交易所直连份额抓取跳过:', e.message);
+    }
+
+    const finalLast = Object.keys(merged).sort().at(-1) || localLast;
+    if (!changed) return { ok: true, updated: false, lastDate: finalLast };
+    const out = {
+      shares: merged,
+      deep_start: remoteMeta.deep_start ?? local.deep_start,
+      trade_days: remoteMeta.trade_days ?? local.trade_days,
+      hist_done: remoteMeta.hist_done ?? local.hist_done,
+    };
     fs.writeFileSync(SHARES_FILE, JSON.stringify(out));
     sharesData = null;
-    try { fs.rmSync(CACHE_FILE, { force: true }); } catch { /* 忽略 */ }
-    return { ok: true, updated: true, lastDate: remoteLast, prevDate: localLast };
+    // 2026-11-27 修：绝不清空 natflowMem 或删除 CACHE_FILE（此前删缓存会导致下一次打开页面
+    // 同步阻塞 17~40 秒重算 61 条新浪日K，手机端 18s 超时直接打不开）。
+    // 改为保留旧缓存供 SWR 秒回，同时后台异步重算并原子替换缓存。
+    if (!natflowInflight) {
+      natflowInflight = computeNatFlow(true).then((fresh) => {
+        if (fresh?.daily?.length) natflowMem = fresh;
+        return fresh;
+      }).catch(() => {}).finally(() => { natflowInflight = null; });
+    }
+    return { ok: true, updated: true, lastDate: finalLast, prevDate: localLast };
   } finally {
     sharesRefreshing = false;
   }
@@ -70,12 +213,77 @@ const IDX_SYMBOLS = { 中证全指: 'sh000985', 沪深300: 'sh000300', 上证50:
 // 指数收盘序列（新浪；2026-11-07 发现新浪对 sh000985 中证全指只存 2011→2016 旧数据，
 // 腾讯白天被 WAF 拦、东财 push2his 此时不通 → 中证全指陈旧时降级用沪深300 作逆势判定锚，误差极小）
 
-// 主计算：每日净买入（合计 + 按指数）+ 持仓总份额曲线
+// 盘中国家队护盘实时估算（纯 SWR：有缓存秒回，后台异步刷新，绝不阻塞 /api/natflow 哪怕 1 毫秒）
+let intraEstCache = { at: 0, data: null };
+let intraEstInflight = null;
+function triggerIntradayRescueRefresh() {
+  if (intraEstInflight) return intraEstInflight;
+  intraEstInflight = (async () => {
+    try {
+      const snap = await Promise.race([
+        buildIntradaySnapshot(),
+        new Promise((r) => setTimeout(() => r(null), 4000)),
+      ]);
+      if (!snap) return intraEstCache.data;
+      const events = snap.events || [];
+      const pulseYi = +events.reduce((s, e) => s + (Number(e.winYi) || 0), 0).toFixed(2);
+      const mult = snap.mult;
+      const excessYi = (snap.cumYi > 0 && snap.baseYi > 0 && snap.cumYi > snap.baseYi)
+        ? +(snap.cumYi - snap.baseYi).toFixed(1)
+        : 0;
+      const estInflowYi = +(Math.max(pulseYi, excessYi * 0.45)).toFixed(1);
+      const active = (mult != null && mult >= 1.35) || pulseYi >= 2.0;
+      const verdict = active
+        ? `🛡 盘中宽基显著放量（同刻量比 ${mult ?? '—'}x · 大单脉冲累计 ${pulseYi} 亿），疑似国家队盘中进场托底约 ~${estInflowYi} 亿`
+        : `盘中 16 只宽基 ETF 累计成交 ${snap.cumYi || 0} 亿（同刻量比 ${mult ?? '—'}x），暂未触发大额异常护盘脉冲`;
+      const out = {
+        phase: snap.phase,
+        time: snap.time,
+        cumYi: snap.cumYi,
+        baseYi: snap.baseYi,
+        mult,
+        pulseYi,
+        estInflowYi,
+        active,
+        eventCount: events.length,
+        topEvents: events.slice(0, 4),
+        verdict,
+      };
+      intraEstCache = { at: Date.now(), data: out };
+      return out;
+    } catch {
+      return intraEstCache.data;
+    } finally {
+      intraEstInflight = null;
+    }
+  })();
+  return intraEstInflight;
+}
+function getIntradayRescueEstimateSWR() {
+  if (!intraEstCache.data || Date.now() - intraEstCache.at >= 45_000) {
+    triggerIntradayRescueRefresh();
+  }
+  return intraEstCache.data;
+}
+
+let natflowMem = null;
+let natflowInflight = null;
+
+// 主计算：每日净买入（合计 + 按指数）+ 持仓总份额曲线 + 盘中实时护盘估算
+// 2026-11-24 修复：改为 Stale-While-Revalidate + 6 并发拉新浪日K，杜绝每小时缓存过期时 40 秒卡死导致前端超时变空
 export async function buildNatFlow(force = false) {
-  let cached = null;
-  try { cached = JSON.parse(fs.readFileSync(CACHE_FILE, 'utf8')); } catch { /* 无缓存 */ }
-  if (!force && cached && Date.now() - cached.builtAt < 60 * 60_000) {
-    // 缓存命中也补算 huijinRange（A 锚点后台刷新完成后，下次请求即可见，不必等 1h）
+  let cached = natflowMem;
+  if (!cached) {
+    try {
+      cached = JSON.parse(fs.readFileSync(CACHE_FILE, 'utf8'));
+      if (cached?.daily?.length) {
+        if (cached.daily.length > 400) cached = { ...cached, daily: cached.daily.slice(-400) };
+        natflowMem = cached;
+      }
+    } catch { /* 无缓存 */ }
+  }
+  const hasUsable = !!(cached && Array.isArray(cached.daily) && cached.daily.length > 0);
+  if (!force && hasUsable) {
     if (!cached.huijinRange?.length) {
       const holders = loadHolders();
       if (holders.fetchedAt) {
@@ -86,22 +294,40 @@ export async function buildNatFlow(force = false) {
         } catch { /* 可选 */ }
       }
     }
-    return cached;
+    const isStale = Date.now() - (cached.builtAt || 0) >= 60 * 60_000;
+    if (isStale && !natflowInflight) {
+      // 后台异步重算，绝不阻塞当前请求
+      natflowInflight = computeNatFlow(false).then((fresh) => {
+        if (fresh?.daily?.length) natflowMem = fresh;
+      }).catch(() => {}).finally(() => { natflowInflight = null; });
+    }
+    const intradayEstimate = getIntradayRescueEstimateSWR();
+    return { ...cached, intradayEstimate };
   }
+  if (!natflowInflight) {
+    natflowInflight = computeNatFlow(force).then((fresh) => {
+      if (fresh?.daily?.length) natflowMem = fresh;
+      return fresh;
+    }).finally(() => { natflowInflight = null; });
+  }
+  const fresh = await natflowInflight;
+  return fresh?.daily?.length ? fresh : (cached || fresh);
+}
 
+async function computeNatFlow(force = false) {
   const shares = loadShares(force);
   const dates = Object.keys(shares).sort();
   if (dates.length < 2) return { daily: [], totals: {}, byIndex: {}, note: '份额缓存为空' };
 
-  // 指数收盘序列（新浪；末根太旧 = 序列陈旧，中证全指降级沪深300）
+  // 指数收盘序列（并发拉取）
   const idxClose = {};
   const freshEnough = (arr) => {
     const lastD = arr?.at(-1)?.date || '';
     if (!lastD || !dates.length) return false;
     const ref = dates.at(-1);
-    return Math.abs(Number(ref) - Number(lastD)) <= 7; // yyyymmdd 数字差 ≤7 ≈ 一周内
+    return Math.abs(Number(ref) - Number(lastD)) <= 7;
   };
-  for (const [name, sym] of Object.entries(IDX_SYMBOLS)) {
+  await Promise.all(Object.entries(IDX_SYMBOLS).map(async ([name, sym]) => {
     try {
       const arr = await fetchCloseSeries(sym, 1300);
       if (!freshEnough(arr)) throw new Error('stale:' + arr.at(-1)?.date);
@@ -109,18 +335,24 @@ export async function buildNatFlow(force = false) {
     } catch {
       if (name === '中证全指') { try { idxClose[name] = await fetchCloseSeries('sh000300', 1300); } catch { /* 可选 */ } }
     }
-  }
+  }));
 
   // 全部涉及代码
   const allCodes = new Set();
   for (const d of dates) for (const c of Object.keys(shares[d])) allCodes.add(c);
 
-  // 收盘价序列（每 code 一次新浪请求）
+  // 收盘价序列（限并发 6，原串行 55 只耗 35~60 秒导致前端超时）
   const closeMap = new Map();
-  for (const code of allCodes) {
-    const sym = (/^(5|6|9)/.test(code) ? 'sh' : 'sz') + code;
-    try { closeMap.set(code, await fetchCloseSeries(sym, 1300)); } catch { /* 单只失败跳过 */ }
-  }
+  const fetchCodeList = [...allCodes];
+  let ci = 0;
+  const worker = async () => {
+    while (ci < fetchCodeList.length) {
+      const code = fetchCodeList[ci++];
+      const sym = (/^(5|6|9)/.test(code) ? 'sh' : 'sz') + code;
+      try { closeMap.set(code, await fetchCloseSeries(sym, 1300)); } catch { /* 单只失败跳过 */ }
+    }
+  };
+  await Promise.all([worker(), worker(), worker(), worker(), worker(), worker()]);
   const closeOf = (code, date) => {
     const arr = closeMap.get(code);
     if (!arr) return null;
@@ -186,18 +418,19 @@ export async function buildNatFlow(force = false) {
       if (idx) byIdx[idx] = +(((byIdx[idx] || 0) + nb).toFixed(2));
     }
     cum += net;
-    // 协同出击数 & 强度指数（2026-11-07 参考 ETF派）：多只同时放量 = 强信号
+    // 协同出击数 & 强度指数（方向一致：净申购日看申购家数，净赎回日看赎回家数，不再混用）
     const etfCount = Object.keys(shares[d] || {}).length;
-    const synergy = etfCount > 0 ? Math.round(subCount / etfCount * 100) : 0;
+    const activeCount = net >= 0 ? subCount : redCount;
+    const synergy = etfCount > 0 ? Math.round(activeCount / etfCount * 100) : 0;
     const absNet = Math.abs(net);
     // 逆势托底：指数急跌日仍在净申购 → 额外加分（国家队行为的标志性特征）
     const ic0 = idxCloseMap.get(p), ic1 = idxCloseMap.get(d);
     const idxPct = ic0 && ic1 ? (ic1 / ic0 - 1) * 100 : null;
     const rescue = idxPct != null && idxPct <= -0.5 && net > 0 ? Math.min(12, Math.round(Math.abs(idxPct) * 2 + absNet / 10)) : 0;
     const strength = Math.min(100, Math.round(
-      Math.min(50, absNet / 5) +          // 净申购额贡献（500 亿封顶→50 分）
+      Math.min(50, absNet / 5) +          // 净申赎额贡献（250 亿封顶→50 分）
       Math.min(30, synergy * 0.3) +        // 协同度贡献（100% 封顶→30 分）
-      Math.min(20, subCount * 2) +         // 申购家数贡献（10 只封顶→20 分）
+      Math.min(20, activeCount * 1.0) +    // 同向家数贡献（20 只封顶→20 分）
       rescue                                // 逆势托底加分（≤12 分）
     ));
     daily.push({
@@ -248,6 +481,29 @@ export async function buildNatFlow(force = false) {
 
   // 汇总卡：最新日 / 近一周(5) / 近一月(21) / 近半年(120) / 近一年(242) / 今年以来
   const sumLast = (n) => +daily.slice(-n).reduce((s, x) => s + x.netYi, 0).toFixed(0);
+  // 16 只宽基篮子 × 近 N 交易日 申赎全景热力图数据（2026-11-17 内部化 wj624 外部看板精华）
+  const HEAT_DAYS = 40;
+  const perEtf = (() => {
+    if (dates.length < 2) return null;
+    const dList = dates.slice(-HEAT_DAYS);
+    const etfs = [];
+    for (const code of Object.keys(shares[dList.at(-1)] || {})) {
+      const name = NAMES[code] || code;
+      const deltas = [];
+      for (let i = 1; i < dList.length; i++) {
+        const d = dList[i], p = dList[i - 1];
+        const ds0 = shares[p]?.[code], ds1 = shares[d]?.[code];
+        if (ds0 == null || ds1 == null || ds0 <= 0) { deltas.push(null); continue; }
+        const sr = ds1 / ds0;
+        if (sr > 1.4 || sr < 0.714) { deltas.push(null); continue; } // 拆分/折算日置空
+        const price = closeOf(code, d);
+        if (price == null) { deltas.push(null); continue; }
+        deltas.push(+(((ds1 - ds0) / 1e8) * price).toFixed(2));
+      }
+      etfs.push({ code, name, deltas });
+    }
+    return { dates: dList.slice(1).map((d) => d.slice(4, 6) + '/' + d.slice(6, 8)), etfs };
+  })();
   const lastDate = dates.at(-1);
   const totals = {
     latest: daily.at(-1)?.netYi ?? 0,
@@ -271,8 +527,10 @@ export async function buildNatFlow(force = false) {
   if (stale || missing > 3) {
     refreshHolders(codeList).catch(() => { /* 后台刷新失败下次再试 */ }); // 异步：本次先用旧值，完成后写盘
   }
-  const out = { builtAt: Date.now(), lastDate, totals, daily, jiacang, huijinRange, latestByEtf, byIndexSample: daily.at(-1)?.byIdx || {}, holdings: { peakMvYi: +peakMvYi.toFixed(0), curMvYi: +curMvYi.toFixed(0), pctOfPeak: peakMvYi > 0 ? +(curMvYi / peakMvYi * 100).toFixed(1) : null } };
-  try { fs.writeFileSync(CACHE_FILE, JSON.stringify({ ...out, daily: daily.slice(-400) })); } catch { /* 忽略 */ }
+  const intradayEstimate = getIntradayRescueEstimateSWR();
+  const trimmedDaily = daily.slice(-400);
+  const out = { builtAt: Date.now(), lastDate, totals, daily: trimmedDaily, jiacang, huijinRange, latestByEtf, perEtf, byIndexSample: daily.at(-1)?.byIdx || {}, holdings: { peakMvYi: +peakMvYi.toFixed(0), curMvYi: +curMvYi.toFixed(0), pctOfPeak: peakMvYi > 0 ? +(curMvYi / peakMvYi * 100).toFixed(1) : null }, intradayEstimate };
+  try { fs.writeFileSync(CACHE_FILE, JSON.stringify(out)); } catch { /* 忽略 */ }
   return out;
 }
 

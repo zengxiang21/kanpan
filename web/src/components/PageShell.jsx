@@ -1,6 +1,5 @@
-// 页面外壳：统一页头 + TabBar。
-// 懒加载由 App 保证 —— 只挂载 activeTab 对应的组件，切走即卸载，
-// 避免 6 个入口合并后同页并发十几个接口请求。
+// 页面外壳：紧凑工作区顶栏 + 一体化 TabBar。
+// 消除了原先「PageShell 大标题 + 本页包含文字链 + TabBar + hint + 子组件二次大标题」五层叠床架屋的乱象。
 export default function PageShell({ page, activeTab, onTab, onSearch, children }) {
   const tabs = page.tabs || [];
   const groups = [...new Set(tabs.map((t) => t.group || ''))];
@@ -8,24 +7,15 @@ export default function PageShell({ page, activeTab, onTab, onSearch, children }
 
   return (
     <div className="page-shell" data-page={page.key}>
-      <div className="page-shell-head">
-        <div>
-          <h2 className="page-title">
-            {page.label}
-            <span className="page-tag">{page.desc}</span>
-          </h2>
-          {tabs.length > 1 && (
-            <div className="page-shell-summary">
-              本页包含：
-              {tabs.map((t, i) => (
-                <span key={t.key}>
-                  <button className="link-btn" onClick={() => onTab(t.key)}>{t.label}</button>{i < tabs.length - 1 ? ' · ' : ''}
-                </span>
-              ))}
-            </div>
-          )}
+      <div className="page-shell-bar">
+        <div className="page-shell-title-wrap">
+          <span className="page-shell-icon">{page.icon}</span>
+          <b className="page-shell-name">{page.label}</b>
+          <span className="page-shell-desc">{page.desc}</span>
         </div>
-        <button className="mini" onClick={onSearch} title="Ctrl+K">搜索功能 / 页面</button>
+        <button className="mini search-trigger-btn" onClick={onSearch} title="全局搜索功能或页面 (Ctrl+K)">
+          🔍 搜索 <kbd>Ctrl+K</kbd>
+        </button>
       </div>
 
       {tabs.length > 1 && (
@@ -44,8 +34,6 @@ export default function PageShell({ page, activeTab, onTab, onSearch, children }
           ))}
         </div>
       )}
-
-      {active?.hint && <div className="hint page-shell-hint">{active.hint}</div>}
 
       <div className="page-shell-body">{children}</div>
     </div>

@@ -54,9 +54,18 @@ export async function postApi(path, body = {}) {
   return r.json().catch(() => ({ ok: false, reason: 'HTTP ' + r.status }));
 }
 
+// 兼容全版本 iOS Safari / 微信内置浏览器（旧版不支持 AbortSignal.timeout）
+function fetchWithTimeout(url, opts = {}, ms = 25_000) {
+  if (typeof AbortController === 'undefined') return fetch(url, opts);
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(new Error('timeout')), ms);
+  return fetch(url, { ...opts, signal: ctrl.signal }).finally(() => clearTimeout(timer));
+}
+
 export async function api(path) {
   if (!CLOUD) {
-    const r = await fetch('/api/' + (LOCAL_ALIAS[path] || path));
+    const r = await fetchWithTimeout('/api/' + (LOCAL_ALIAS[path] || path), {}, 25_000);
+    if (!r.ok) throw new Error('HTTP ' + r.status);
     return r.json();
   }
   if (!cloudCache) {

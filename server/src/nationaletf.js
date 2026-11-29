@@ -61,8 +61,8 @@ const KLINE_TTL = 5 * 60_000;
 const LIVE_TTL = 30_000;
 
 // ---------- 底层抓取 ----------
-async function jget(url) {
-  const r = await fetch(url, { headers: H });
+async function jget(url, timeoutMs = 4500) {
+  const r = await fetch(url, { headers: H, signal: AbortSignal.timeout(timeoutMs) });
   if (!r.ok) throw new Error(`EM ${r.status}`);
   return r.json();
 }
@@ -303,18 +303,47 @@ const cnDate = (d = new Date()) => d.toLocaleDateString('sv-SE', { timeZone: 'As
 const klineCache = { at: 0, data: null };
 const liveCache = { at: 0, data: null };
 
-async function fetchAllKlines() {
-  // 主源（东财）并发无碍；一旦降级到腾讯备源，并发 17 个会被 ifzq 限流返回 HTML 验证页（2026-11-08 实测），
-  // 故统一改为串行 + 80ms 间隔：东财正常时多耗约 1.5s（有 60s 缓存，无感），降级时保证可用
+const KLINE_DISK_FILE = path.join(__dirname, '..', 'data', 'nationaletf-kline.json');
+let klineRefreshing = false;
+
+async function fetchAllKlinesLive() {
   const targets = [...ETF_BASKET.map((e) => e.secid), HS300_SECID];
-  const results = [];
-  for (let i = 0; i < targets.length; i++) {
-    results.push(await fetchKline(targets[i]).catch(() => []));
-    if (i < targets.length - 1) await new Promise((r) => setTimeout(r, 80));
-  }
+  const results = new Array(targets.length).fill([]);
+  let nextIdx = 0;
+  const worker = async () => {
+    while (nextIdx < targets.length) {
+      const i = nextIdx++;
+      results[i] = await fetchKline(targets[i]).catch(() => []);
+    }
+  };
+  await Promise.all([worker(), worker(), worker(), worker()]);
   const out = {};
   ETF_BASKET.forEach((e, i) => { out[e.code] = results[i] || []; });
-  return { klineByCode: out, hs300: results[ETF_BASKET.length] || [] };
+  const data = { klineByCode: out, hs300: results[ETF_BASKET.length] || [] };
+  const okCount = Object.values(out).filter((a) => a.length > 10).length;
+  if (okCount >= ETF_BASKET.length / 2) {
+    try {
+      fs.mkdirSync(path.dirname(KLINE_DISK_FILE), { recursive: true });
+      fs.writeFileSync(KLINE_DISK_FILE, JSON.stringify({ at: Date.now(), data }));
+    } catch { /* ignore */ }
+  }
+  return data;
+}
+
+async function fetchAllKlines() {
+  try {
+    if (fs.existsSync(KLINE_DISK_FILE)) {
+      const saved = JSON.parse(fs.readFileSync(KLINE_DISK_FILE, 'utf8'));
+      if (saved?.data?.klineByCode && Object.keys(saved.data.klineByCode).length >= 10) {
+        if (Date.now() - (saved.at || 0) > 30 * 60_000 && !klineRefreshing) {
+          klineRefreshing = true;
+          fetchAllKlinesLive().then((d) => { klineCache.data = d; klineCache.at = Date.now(); }).catch(() => {}).finally(() => { klineRefreshing = false; });
+        }
+        return saved.data;
+      }
+    }
+  } catch { /* ignore */ }
+  return fetchAllKlinesLive();
 }
 
 async function fetchLive() {

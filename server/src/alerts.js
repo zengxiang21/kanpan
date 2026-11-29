@@ -79,15 +79,20 @@ export async function runAlertEngine(state, phase = 'open') {
   }
   prevZtSet = ztSet;
 
-  // 2.5) 大单预警（分钟量能推断：放量×3 + 价格急动；连续2分钟升级持续大单）
+  // 2.5) 大单预警（分钟量能推断 + 极速快照差分：支持 🔥主力点火急拉 与 🚨封单骤减 高优告警）
   for (const e of takeEvents()) {
-    const isBuy = e.kind.startsWith('bigbuy');
     const sustained = e.kind.endsWith('2');
-    fire('bigorder_' + e.kind + '_' + e.code, {
-      type: 'bigorder', level: sustained || e.kind === 'bigsell' ? 'warn' : 'info', priority: 'low',
+    const isSealDrop = e.tag && e.tag.includes('封单骤减');
+    const isRocket = e.tag && e.tag.includes('主力点火');
+    fire('bigorder_' + (e.tag || e.kind) + '_' + e.code, {
+      type: 'bigorder',
+      level: isSealDrop ? 'hot' : (sustained || e.kind === 'bigsell' ? 'warn' : 'info'),
+      priority: isSealDrop ? 'critical' : (isRocket ? 'normal' : 'low'),
       code: e.code, name: e.name,
-      title: `${e.name} ${BIG_LABEL[e.kind] || '大单异动'}`,
-      body: `分钟放量 ${e.ratio} 倍 · 分钟${e.chg >= 0 ? '涨' : '跌'} ${Math.abs(e.chg)}% · 现价 ${e.price}${sustained ? ` · 连续 ${e.streak} 分钟大量` : ''}`,
+      title: `${e.name} ${e.tag || BIG_LABEL[e.kind] || '大单异动'}`,
+      body: isSealDrop
+        ? `${e.tag} · 现价 ${e.price}，警惕炸板风险，排队买单及时撤、持仓准备兑现`
+        : `放量强度 ${e.ratio} 倍 · 区间${e.chg >= 0 ? '急涨' : '急跌'} ${Math.abs(e.chg)}% · 现价 ${e.price}${sustained ? ` · 连续 ${e.streak} 轮大量` : ''}`,
     });
   }
 

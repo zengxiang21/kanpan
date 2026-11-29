@@ -7,11 +7,12 @@
 // + 站上分时均价 / 流通市值弹性 / 昨日涨停连板基因
 // 防坑：换手 >25% 分歧大、分时均价下方、炸板池同身位 → 降权并在理由里点名
 import { industryOf } from './industries.js';
+import { gateRows } from './riskgate.js';
 
 const limitPctOf = (code) => {
   const c = String(code);
   if (c.startsWith('30') || c.startsWith('68')) return 20; // 创业板/科创板（含其 ST）
-  if (c.startsWith('8') || c.startsWith('4')) return 30;   // 北交所
+  if (/^(8|4|92)/.test(c)) return 30;   // 北交所（含 920 新代码段）
   return 10;                                               // 主板（主板 ST 为 5%，但 ST 已整体排除）
 };
 const isSTName = (name) => /ST/i.test(name || ''); // ST 与 *ST 都含 "ST"
@@ -115,11 +116,14 @@ export function buildSealupCandidates(state, opts = {}) {
     });
   }
 
-  out.sort((a, b) => b.score - a.score);
+  // 统一避雷过滤（ST/退市/业绩暴雷/新闻严重风险直接剔除）
+  const gated = gateRows(out);
+  const safeList = gated.safe.concat(gated.warned);
+  safeList.sort((a, b) => b.score - a.score);
   return {
-    ok: out.length > 0,
-    list: out.slice(0, opts.topN || 6),
-    scanned: out.length,
-    note: '封板候选 = 距涨停空间 + 板块效应（同行业涨停家数/高度板）+ 量比换手 + 大单持续买入 + 分时均价位置 + 流通弹性 + 昨日涨停基因。分数是概率不是保证：≥80 可排队打板，60-80 半路，<60 观察。炸板代价 -10%，封单 <3000万 的板不打。',
+    ok: safeList.length > 0,
+    list: safeList.slice(0, opts.topN || 6),
+    scanned: safeList.length,
+    note: '封板候选 = 距涨停空间 + 板块效应（同行业涨停家数/高度板）+ 量比换手 + 大单持续买入 + 分时均价位置 + 流通弹性 + 昨日涨停基因 + 统一避雷过滤。分数是概率不是保证：≥80 可排队打板，60-80 半路，<60 观察。炸板代价 -10%，封单 <3000万 的板不打。',
   };
 }
