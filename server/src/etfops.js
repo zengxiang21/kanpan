@@ -574,12 +574,13 @@ async function buildRotation(qdiiPrem = {}, envLevel = 'cool', day = shDay()) {
       riskRawSum += r._timingRaw;
     }
   }
-  const bondRaw = Math.max(0.15, 1 - riskRawSum);
-  const timingSum = riskRawSum + bondRaw;
+  const bondTarget = Math.max(0.15, 1 - riskRawSum); // 国债硬下限 15%，绝不被归一化压破
+  const riskBudget = 1 - bondTarget;
   const coreBaseRows = baseRaw.map((r) => {
     const rpWeight = invSum > 0 ? +(r._invVol / invSum * 100).toFixed(1) : 25;
-    const rawW = r.safeHaven ? bondRaw : r._timingRaw;
-    const timingWeight = timingSum > 0 ? +(rawW / timingSum * 100).toFixed(1) : 25;
+    const timingWeight = r.safeHaven
+      ? +(bondTarget * 100).toFixed(1)
+      : (riskRawSum > 0 ? +((r._timingRaw / riskRawSum) * riskBudget * 100).toFixed(1) : 25);
     delete r._invVol;
     delete r._timingRaw;
     return {
@@ -697,7 +698,7 @@ async function buildRotation(qdiiPrem = {}, envLevel = 'cool', day = shDay()) {
   for (const r of coreBaseRows) attachExec(r);
   for (const r of coreRows) attachExec(r);
 
-  // 结合今日实时行情（年线乖离 + 当日涨跌 + 分时VWAP + QDII溢价）生成底仓每日具体操作指令
+  // 结合今日实时行情（年线乖离 + 当日涨跌 + 分时VWAP + QDII溢价）生成简短明确的每日操作指令
   const hasGoldPit = coreBaseRows.some((r) => !r.safeHaven && !r.premWarn && r.ma250Dev != null && r.ma250Dev <= -10);
   const hasOverheat = coreBaseRows.some((r) => !r.safeHaven && r.ma250Dev != null && r.ma250Dev >= 20);
   const briefBits = [];
@@ -708,68 +709,61 @@ async function buildRotation(qdiiPrem = {}, envLevel = 'cool', day = shDay()) {
     if (r.premWarn) {
       badge = '🔴 溢价禁买';
       tone = 'danger';
-      action = `场内溢价 ${r.qdiiPrem}%（>3%红线），今日严禁新买/加仓；若已超配可逢高兑现至 ${r.timingWeight}%，等溢价回落`;
-      briefBits.push(`${r.name}溢价${r.qdiiPrem}%禁买`);
+      action = `溢价 ${r.qdiiPrem}% > 3%，严禁加仓；超配可减至 ${r.timingWeight}%`;
+      briefBits.push(`${r.name}溢价禁买`);
     } else if (r.safeHaven) {
       if (hasOverheat && !hasGoldPit) {
-        badge = '🛡 蓄水池承接';
+        badge = '🛡 承接止盈';
         tone = 'info';
-        action = `有资产触发过热止盈，止盈资金转入本债吃息（目标 ${r.timingWeight}%，低吸参考 ${pStr}）`;
+        action = `接纳过热止盈资金吃息，配至 ${r.timingWeight}%`;
       } else if (hasGoldPit) {
-        badge = '💰 弹药库调拨';
+        badge = '💰 调拨抄底';
         tone = 'info';
-        action = `有资产进入黄金坑，可从本债抽出部分资金逢低抄底（底仓保留 ≥15%，目标 ${r.timingWeight}%）`;
+        action = `可抽资补黄金坑，保留底线 ${r.timingWeight}%`;
       } else {
         badge = '🛡 压舱持有';
         tone = 'neutral';
-        action = `稳健吃息压舱，维持目标 ${r.timingWeight}%（定投/回补参考 ${pStr}）`;
+        action = `稳健吃息，维持 ${r.timingWeight}%`;
       }
     } else if (dev != null && dev <= -10) {
       if ((r.pct ?? 0) <= -0.5 || r.signal === '低吸买') {
-        badge = '🟢 今日多买低吸';
+        badge = '🟢 分批多买';
         tone = 'buy';
-        action = `低于年线 ${Math.abs(dev)}% 且今日走弱/止跌，黄金坑分批多买至 ${r.timingWeight}%（参考低吸价 ${pStr}）`;
+        action = `低于年线 ${Math.abs(dev)}%，今日走弱可低吸至 ${r.timingWeight}%（参考 ${pStr}）`;
       } else if ((r.pct ?? 0) >= 1.5) {
-        badge = '🟢 黄金坑勿追高';
+        badge = '🟢 低估勿追高';
         tone = 'buy';
-        action = `低于年线 ${Math.abs(dev)}% 低估区，但今日已涨 +${r.pct}%，等盘中回踩 ${pStr} 再加至 ${r.timingWeight}%`;
+        action = `低于年线 ${Math.abs(dev)}%，今日涨 +${r.pct}%，等回踩 ${pStr} 再加至 ${r.timingWeight}%`;
       } else {
         badge = '🟢 黄金坑多买';
         tone = 'buy';
-        action = `低于年线 ${Math.abs(dev)}%，可分批超配至 ${r.timingWeight}%（优先等分时低吸价 ${pStr}）`;
+        action = `低于年线 ${Math.abs(dev)}%，分批加至 ${r.timingWeight}%（低吸 ${pStr}）`;
       }
-      briefBits.push(`${r.name}黄金坑多买至${r.timingWeight}%`);
+      briefBits.push(`${r.name}多买至${r.timingWeight}%`);
     } else if (dev != null && dev >= 20) {
-      if ((r.pct ?? 0) >= 1.0 || r.signal === '高抛卖') {
-        badge = '🟠 今日逢高止盈';
-        tone = 'trim';
-        action = `高出年线 +${dev}% 且今日冲高 +${r.pct ?? 0}%，减仓至 ${r.timingWeight}% 落袋进国债（留底仓不清零）`;
-      } else {
-        badge = '🟠 过热减仓区';
-        tone = 'trim';
-        action = `高出年线 +${dev}%，停止加仓并逢高减至 ${r.timingWeight}%（利润转入十年国债，永不清零）`;
-      }
-      briefBits.push(`${r.name}超年线+${dev}%逢高减至${r.timingWeight}%`);
+      badge = (r.pct ?? 0) >= 1.0 || r.signal === '高抛卖' ? '🟠 逢高止盈' : '🟠 过热减仓';
+      tone = 'trim';
+      action = `超年线 +${dev}%，减至 ${r.timingWeight}% 落袋进国债（不清零）`;
+      briefBits.push(`${r.name}减至${r.timingWeight}%`);
     } else if (dev != null && dev <= -3 && ((r.pct ?? 0) <= -0.5 || r.signal === '低吸买')) {
-      badge = '🔵 偏低位小补';
+      badge = '🔵 偏低小补';
       tone = 'info';
-      action = `略低于年线 ${Math.abs(dev)}% 且今日回调，适合正常定投/小补至 ${r.timingWeight}%（低吸价 ${pStr}）`;
-      briefBits.push(`${r.name}偏低位可小补`);
+      action = `略低于年线 ${Math.abs(dev)}%，可小补至 ${r.timingWeight}%（参考 ${pStr}）`;
     } else if (dev != null && dev >= 12) {
-      badge = '🟡 偏高持有不追';
+      badge = '🟡 持有不追';
       tone = 'warn';
-      action = `高于年线 +${dev}%，维持 ${r.timingWeight}% 持有为主，不追高，距止盈线(+20%)还有 +${(20 - dev).toFixed(1)}%`;
+      action = `高于年线 +${dev}%，维持 ${r.timingWeight}%，距止盈线(+20%)尚余 ${(20 - dev).toFixed(1)}%`;
     } else {
       badge = '⚪ 标配持有';
       tone = 'neutral';
-      action = `距年线 ${dev != null ? `${dev >= 0 ? '+' : ''}${dev}%` : '—'} 健康区，维持 ${r.timingWeight}% 无需折腾（定投低吸价 ${pStr}）`;
+      action = `健康区不动，定投参考低吸价 ${pStr}`;
     }
     r.dailyAction = { badge, tone, action };
     r.buyAdvice = `${badge} · ${action}`;
   }
   const dailyBrief = briefBits.length
-    ? `今日底仓重点：${briefBits.join(' ｜ ')}；其余标配不动（月末合计偏离 ≥8% 再统一调仓）`
-    : '今日四资产均在健康区间、无溢价/过热异常：底仓安心持有不动，有新钱定投优先按盘中低吸价分批接';
+    ? `${briefBits.join(' · ')}（其余不动，月末偏离 ≥8% 统一调仓）`
+    : '四资产均在健康区，安心持有不动';
 
   const coreSatellite = {
     version: 'v2-core-satellite-timing',
