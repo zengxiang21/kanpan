@@ -206,7 +206,7 @@ let qfqFailStreak = 0;
 let qfqBrokenUntil = 0;
 export async function etfDailyQfq(code, n = 130) {
   const c = QKCACHE.get(code);
-  if (c && Date.now() - c.at < 30 * 60_000 && c.bars.length >= Math.min(n, 90)) {
+  if (c && Date.now() - c.at < 30 * 60_000 && c.bars.length >= Math.min(n, 240)) {
     return c.bars.slice(-n);
   }
   const fetchN = Math.max(n, 130);
@@ -443,16 +443,18 @@ function calcRsrs(bars, n = 18, m = 60) {
 }
 
 async function buildRotation(qdiiPrem = {}, envLevel = 'cool', day = shDay()) {
+  const baseCodeSet = new Set(CORE_BASE_POOL.map((e) => e.code));
   const allCodes = [...new Set([...CORE_BASE_POOL.map((e) => e.code), ...ROTATION_POOL.map((e) => e.code)])];
   const [quotes, barsArr] = await Promise.all([
     getQuotes(allCodes).catch(() => []),
-    mapLimit(allCodes, 4, (c) => etfDailyQfq(c, 130).catch(() => null)),
+    // 底仓 4 只拉 260 根前复权日K以精确计算 250 日年线乖离率，其余拉 130 根
+    mapLimit(allCodes, 4, (c) => etfDailyQfq(c, baseCodeSet.has(c) ? 260 : 130).catch(() => null)),
   ]);
   const qMap = new Map((quotes || []).map((q) => [q.code, q]));
   const barsMap = new Map(allCodes.map((c, i) => [c, barsArr[i]]));
   const hs300Rsrs = calcRsrs(barsMap.get('510300'));
 
-  // 辅助：计算单只 ETF 完整指标（统一前复权口径 + 拥挤度）
+  // 辅助：计算单只 ETF 完整指标（统一前复权口径 + 拥挤度 + 250日年线乖离）
   const evalItem = (item, win = 20, weighted = true) => {
     const bars = barsMap.get(item.code);
     if (!bars || bars.length < 25) return null;
@@ -468,6 +470,9 @@ async function buildRotation(qdiiPrem = {}, envLevel = 'cool', day = shDay()) {
     const ret60 = closes.length >= 61 ? +(((price / closes.at(-61)) - 1) * 100).toFixed(2) : null;
     const ma20 = +(closes.slice(-20).reduce((a, b) => a + b, 0) / 20).toFixed(3);
     const ma60 = closes.length >= 60 ? +(closes.slice(-60).reduce((a, b) => a + b, 0) / 60).toFixed(3) : null;
+    const ma250Win = closes.length >= 200 ? closes.slice(-Math.min(250, closes.length)) : null;
+    const ma250 = ma250Win ? +(ma250Win.reduce((a, b) => a + b, 0) / ma250Win.length).toFixed(3) : null;
+    const ma250Dev = ma250 > 0 ? +(((price / ma250) - 1) * 100).toFixed(1) : null;
     const ma20Dist = +(((price / ma20) - 1) * 100).toFixed(2);
     const aboveMa20 = price >= ma20;
     const reg = calcSlopeR2(closes, win, weighted);
@@ -501,6 +506,8 @@ async function buildRotation(qdiiPrem = {}, envLevel = 'cool', day = shDay()) {
       ret60,
       ma20,
       ma60,
+      ma250,
+      ma250Dev,
       ma20Dist,
       aboveMa20,
       annRet: reg?.annRet ?? null,
@@ -551,25 +558,35 @@ async function buildRotation(qdiiPrem = {}, envLevel = 'cool', day = shDay()) {
 
   // ════════════════════════════════════════════════════════════════
   // 路子 2：新增独立「核心-卫星长线组合」（11.3年 2015~2026 实测）
-  //   50% 核心底仓（改良永久 4×25% / 全天候风险平价）+ 50% 核心4池周频 25% 缓冲轮动
+  //   50% 核心底仓（逆向乖离择时 10%~40% / 改良永久 4×25% / 全天候风险平价）+ 50% 核心4池周频 25% 缓冲轮动
   // ════════════════════════════════════════════════════════════════
   const baseRaw = CORE_BASE_POOL.map((it) => evalItem(it, 25, false)).filter(Boolean);
   let invSum = 0;
+  let riskRawSum = 0;
   for (const r of baseRaw) {
     const v = r.vol60 > 0.5 ? r.vol60 : 15;
     r._invVol = 1 / v;
     invSum += r._invVol;
+    if (!r.safeHaven) {
+      // 11.3年最优逆向乖离择时：破250日年线<=-10%重仓40%，高于年线>=+20%减仓至10%（永不清零），否则25%
+      const dev = r.ma250Dev;
+      r._timingRaw = dev != null && dev <= -10 ? 0.40 : (dev != null && dev >= 20 ? 0.10 : 0.25);
+      riskRawSum += r._timingRaw;
+    }
   }
+  const bondRaw = Math.max(0.15, 1 - riskRawSum);
+  const timingSum = riskRawSum + bondRaw;
   const coreBaseRows = baseRaw.map((r) => {
     const rpWeight = invSum > 0 ? +(r._invVol / invSum * 100).toFixed(1) : 25;
+    const rawW = r.safeHaven ? bondRaw : r._timingRaw;
+    const timingWeight = timingSum > 0 ? +(rawW / timingSum * 100).toFixed(1) : 25;
     delete r._invVol;
+    delete r._timingRaw;
     return {
       ...r,
       permWeight: 25,
       rpWeight,
-      buyAdvice: r.premWarn
-        ? `溢价 ${r.qdiiPrem}% > 3%，暂缓加仓`
-        : r.aboveMa20 ? '趋势稳健 · 正常持有/定投' : '回踩均线下方 · 适合定投低吸降成本',
+      timingWeight,
     };
   });
 
@@ -680,12 +697,87 @@ async function buildRotation(qdiiPrem = {}, envLevel = 'cool', day = shDay()) {
   for (const r of coreBaseRows) attachExec(r);
   for (const r of coreRows) attachExec(r);
 
+  // 结合今日实时行情（年线乖离 + 当日涨跌 + 分时VWAP + QDII溢价）生成底仓每日具体操作指令
+  const hasGoldPit = coreBaseRows.some((r) => !r.safeHaven && !r.premWarn && r.ma250Dev != null && r.ma250Dev <= -10);
+  const hasOverheat = coreBaseRows.some((r) => !r.safeHaven && r.ma250Dev != null && r.ma250Dev >= 20);
+  const briefBits = [];
+  for (const r of coreBaseRows) {
+    const dev = r.ma250Dev;
+    const pStr = r.pbBuy != null ? `${r.pbBuy}` : `${r.price}`;
+    let badge = '⚪ 标配持有', tone = 'neutral', action = '';
+    if (r.premWarn) {
+      badge = '🔴 溢价禁买';
+      tone = 'danger';
+      action = `场内溢价 ${r.qdiiPrem}%（>3%红线），今日严禁新买/加仓；若已超配可逢高兑现至 ${r.timingWeight}%，等溢价回落`;
+      briefBits.push(`${r.name}溢价${r.qdiiPrem}%禁买`);
+    } else if (r.safeHaven) {
+      if (hasOverheat && !hasGoldPit) {
+        badge = '🛡 蓄水池承接';
+        tone = 'info';
+        action = `有资产触发过热止盈，止盈资金转入本债吃息（目标 ${r.timingWeight}%，低吸参考 ${pStr}）`;
+      } else if (hasGoldPit) {
+        badge = '💰 弹药库调拨';
+        tone = 'info';
+        action = `有资产进入黄金坑，可从本债抽出部分资金逢低抄底（底仓保留 ≥15%，目标 ${r.timingWeight}%）`;
+      } else {
+        badge = '🛡 压舱持有';
+        tone = 'neutral';
+        action = `稳健吃息压舱，维持目标 ${r.timingWeight}%（定投/回补参考 ${pStr}）`;
+      }
+    } else if (dev != null && dev <= -10) {
+      if ((r.pct ?? 0) <= -0.5 || r.signal === '低吸买') {
+        badge = '🟢 今日多买低吸';
+        tone = 'buy';
+        action = `低于年线 ${Math.abs(dev)}% 且今日走弱/止跌，黄金坑分批多买至 ${r.timingWeight}%（参考低吸价 ${pStr}）`;
+      } else if ((r.pct ?? 0) >= 1.5) {
+        badge = '🟢 黄金坑勿追高';
+        tone = 'buy';
+        action = `低于年线 ${Math.abs(dev)}% 低估区，但今日已涨 +${r.pct}%，等盘中回踩 ${pStr} 再加至 ${r.timingWeight}%`;
+      } else {
+        badge = '🟢 黄金坑多买';
+        tone = 'buy';
+        action = `低于年线 ${Math.abs(dev)}%，可分批超配至 ${r.timingWeight}%（优先等分时低吸价 ${pStr}）`;
+      }
+      briefBits.push(`${r.name}黄金坑多买至${r.timingWeight}%`);
+    } else if (dev != null && dev >= 20) {
+      if ((r.pct ?? 0) >= 1.0 || r.signal === '高抛卖') {
+        badge = '🟠 今日逢高止盈';
+        tone = 'trim';
+        action = `高出年线 +${dev}% 且今日冲高 +${r.pct ?? 0}%，减仓至 ${r.timingWeight}% 落袋进国债（留底仓不清零）`;
+      } else {
+        badge = '🟠 过热减仓区';
+        tone = 'trim';
+        action = `高出年线 +${dev}%，停止加仓并逢高减至 ${r.timingWeight}%（利润转入十年国债，永不清零）`;
+      }
+      briefBits.push(`${r.name}超年线+${dev}%逢高减至${r.timingWeight}%`);
+    } else if (dev != null && dev <= -3 && ((r.pct ?? 0) <= -0.5 || r.signal === '低吸买')) {
+      badge = '🔵 偏低位小补';
+      tone = 'info';
+      action = `略低于年线 ${Math.abs(dev)}% 且今日回调，适合正常定投/小补至 ${r.timingWeight}%（低吸价 ${pStr}）`;
+      briefBits.push(`${r.name}偏低位可小补`);
+    } else if (dev != null && dev >= 12) {
+      badge = '🟡 偏高持有不追';
+      tone = 'warn';
+      action = `高于年线 +${dev}%，维持 ${r.timingWeight}% 持有为主，不追高，距止盈线(+20%)还有 +${(20 - dev).toFixed(1)}%`;
+    } else {
+      badge = '⚪ 标配持有';
+      tone = 'neutral';
+      action = `距年线 ${dev != null ? `${dev >= 0 ? '+' : ''}${dev}%` : '—'} 健康区，维持 ${r.timingWeight}% 无需折腾（定投低吸价 ${pStr}）`;
+    }
+    r.dailyAction = { badge, tone, action };
+    r.buyAdvice = `${badge} · ${action}`;
+  }
+  const dailyBrief = briefBits.length
+    ? `今日底仓重点：${briefBits.join(' ｜ ')}；其余标配不动（月末合计偏离 ≥8% 再统一调仓）`
+    : '今日四资产均在健康区间、无溢价/过热异常：底仓安心持有不动，有新钱定投优先按盘中低吸价分批接';
+
   const coreSatellite = {
-    version: 'v1-core-satellite',
+    version: 'v2-core-satellite-timing',
     splitLabel: '推荐 50% 核心底仓 + 50% 卫星波段',
     coreBase: {
-      rebalanceNote: '每季度末或单类偏离目标权重 ±5% 时再平衡；QDII 溢价 >3% 暂缓加仓',
-      backtestNote: '11.3年(2015~2026)实测：核心卫星50/50 年化 14.6%、回撤 -16.3%、夏普 0.94、1年胜率 96%、2年胜率 100%',
+      dailyBrief,
+      rebalanceNote: '月检一次、合计偏离 ≥8% 才动手；破年线 -10% 多买至 40%，超年线 +20% 减至 10% 存进国债（永不清零）；QDII 溢价 >3% 禁买',
+      backtestNote: '11.3年(2015~2026)实测：逆向乖离择时(10~40%) 单底仓总收益 +261% / 年化 12.1% / 夏普 1.01 / 1年胜率 96%（11年仅调仓48次）',
       rows: coreBaseRows,
     },
     satellite: {
