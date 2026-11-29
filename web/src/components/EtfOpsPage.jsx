@@ -351,13 +351,14 @@ export default function EtfOpsPage({ onOpenStock }) {
                       const effAmt = acctStage === 'new' && r.safeHaven ? amt + parkedYuan : (r.premWarn && acctStage === 'new' ? 0 : amt);
                       const da = r.dailyAction || {};
                       const ep = r.execPlan || {};
-                      const todayAmt = acctStage === 'new' && ep.todayRatio > 0 ? effAmt * ep.todayRatio : 0;
-                      const todayLots = lotsOf(todayAmt, ep.buy1 || r.price);
+                      const stepRatio = ep.stepRatio ?? ep.todayRatio ?? 0;
+                      const stepAmt = acctStage === 'new' && stepRatio > 0 ? effAmt * stepRatio : 0;
+                      const stepLots = lotsOf(stepAmt, ep.buy1 || r.price);
                       const toneCls = da.tone === 'buy' ? 'lb-green'
                         : da.tone === 'danger' ? 'lb-high'
                           : da.tone === 'trim' || da.tone === 'warn' ? 'lb-warn' : '';
                       return (
-                        <tr key={r.code} className={da.tone === 'buy' ? 'row-up' : ''}>
+                        <tr key={r.code} className={da.tone === 'buy' && ep.buyToday ? 'row-up' : ''}>
                           <td className="name">
                             <span className="name-link" onClick={() => onOpenStock?.(r.code, r.name)}><b>{r.name}</b></span>
                             <small> {r.code}</small>
@@ -388,10 +389,10 @@ export default function EtfOpsPage({ onOpenStock }) {
                           <td style={{ whiteSpace: 'normal', lineHeight: 1.45, maxWidth: 380 }}>
                             <div>
                               {da.badge && <span className={`lb ${toneCls}`} style={{ marginRight: 6, fontSize: 10.5 }}>{da.badge}</span>}
-                              {acctStage === 'new' && todayAmt > 0 && (
-                                <b className="up" style={{ fontSize: 11.5 }}>
-                                  今日首笔约 {fmtY(todayAmt)}{todayLots > 0 ? `（约 ${todayLots} 份）` : ''}
-                                </b>
+                              {acctStage === 'new' && stepAmt > 0 && (
+                                <span className={ep.buyToday ? 'up bold' : 'muted'} style={{ fontSize: 11.5 }}>
+                                  {ep.buyToday ? '单笔参考' : '到价单笔'} {fmtY(stepAmt)}{stepLots > 0 ? `（约 ${stepLots} 份）` : ''}
+                                </span>
                               )}
                             </div>
                             <div style={{ fontSize: 11.5, marginTop: 2 }} className={da.tone === 'danger' ? 'down' : ''}>
