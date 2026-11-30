@@ -203,7 +203,7 @@ function BloombergPanel() {
   );
 }
 
-export default function PreMarket({ tick, onOpenStock }) {
+export default function PreMarket({ tick, onOpenStock, onOpenPage }) {
   const [global, setGlobal] = useState([]);
   const [us, setUs] = useState([]);
   const [news, setNews] = useState([]);
@@ -216,6 +216,7 @@ export default function PreMarket({ tick, onOpenStock }) {
   const [decision, setDecision] = useState(null);
   const [pmd, setPmd] = useState(null);
   const [pcr, setPcr] = useState(null);
+  const [fed, setFed] = useState(null);
   const [pmSection, setPmSection] = useState('core');
 
   useEffect(() => {
@@ -231,6 +232,7 @@ export default function PreMarket({ tick, onOpenStock }) {
       api('decision').then((d) => d && setDecision(d)).catch(() => {});
       api('premarket-decision').then((d) => d && setPmd(d)).catch(() => {});
       api('pcr').then((d) => d?.market && setPcr(d)).catch(() => {});
+      api('fed').then((d) => d && !d.error && setFed(d)).catch(() => {});
     };
     fast(); slow();
     if (CLOUD) return;
@@ -565,6 +567,29 @@ export default function PreMarket({ tick, onOpenStock }) {
 
       {showMacro && (
         <>
+          {fed && (
+            <div className="panel" style={{ marginBottom: 10 }}>
+              <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8, fontSize: 12.5 }}>
+                <b>🏛 美联储 FOMC</b>
+                <span>利率 <b>{fed.latestMeeting?.range || '—'}%</b>（{fed.latestMeeting?.actionZh} · {fed.latestMeeting?.tally}）</span>
+                <span>
+                  鹰鸽指数{' '}
+                  <b className={fed.hawkDove?.tone === 'hawk' ? 'up' : fed.hawkDove?.tone === 'dove' ? 'down' : ''}>
+                    {fed.hawkDove?.latest != null ? `${fed.hawkDove.latest > 0 ? '+' : ''}${fed.hawkDove.latest} ${fed.hawkDove.label}` : '—'}
+                  </b>
+                </span>
+                {fed.nextMeeting && (
+                  <span className="muted">
+                    下次 {fed.nextMeeting.label}（还有 {fed.nextMeeting.daysLeft} 天{fed.nextMeeting.inBlackout ? '·静默期' : ''}）
+                  </span>
+                )}
+                <span style={{ flex: 1 }} />
+                <button type="button" className="mini" onClick={() => onOpenPage?.('fed')}>
+                  票委立场与讲话 →
+                </button>
+              </div>
+            </div>
+          )}
           <RiskCalendarPanel onOpenStock={onOpenStock} />
           <div className="panel" style={{ marginBottom: 10 }}>
             <h3 style={{ cursor: 'pointer' }} onClick={() => setEvOpen((v) => !v)}>

@@ -42,6 +42,7 @@ const WhalePage = lazy(() => import('./components/WhalePage.jsx'));
 const CopyTradePage = lazy(() => import('./components/CopyTradePage.jsx'));
 const EqnNewsPage = lazy(() => import('./components/EqnNewsPage.jsx'));
 const CrossMarketPage = lazy(() => import('./components/CrossMarketPage.jsx'));
+const FedPage = lazy(() => import('./components/FedPage.jsx'));
 
 // ---------- 完整模式：5 大清晰分组，涵盖全部功能 ----------
 export const MENU_CLASSIC = [
@@ -80,6 +81,7 @@ export const MENU_CLASSIC = [
       { key: 'crossmarket', label: '期指与币圈对标', comp: CrossMarketPage },
       { key: 'futupos', label: '机构多空', comp: FutuPosPage },
       { key: 'liquidity', label: '杠杆与流动性', comp: LiquidityPage },
+      { key: 'fed', label: '美联储 FOMC', comp: FedPage },
       { key: 'sealtrend', label: '封单趋势', comp: SealTrendPanel },
       { key: 'emotion', label: '情绪总览', comp: EmotionPanel },
     ],
@@ -177,6 +179,7 @@ export const PAGES = [
       { key: 'crossmarket', label: '📡 期指与对标', comp: CrossMarketPage, alias: 'crossmarket' },
       { key: 'futupos', label: '🏦 机构多空', comp: FutuPosPage, alias: 'futupos' },
       { key: 'liquidity', label: '💧 杠杆流动性', comp: LiquidityPage, alias: 'liquidity' },
+      { key: 'fed', label: '🏛 美联储FOMC', comp: FedPage, alias: 'fed' },
       { key: 'sealtrend', label: '📈 封单趋势', comp: SealTrendPanel, alias: 'sealtrend' },
       { key: 'emotion', label: '🌡 情绪总览', comp: EmotionPanel, alias: 'emotion' },
     ],

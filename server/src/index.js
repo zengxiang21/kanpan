@@ -88,6 +88,7 @@ import { buildOpportunity } from './opportunity.js';
 import { buildSealupCandidates } from './sealup.js';
 import { buildEtfMinute } from './etfminute.js';
 import { buildTreasury } from './treasury.js';
+import { buildFedDashboard } from './fed.js';
 import { todayEvents, anomalyDates, buildAnomalyReview, dayOf } from './anomaly.js';
 import { buildPlaybook } from './playbook.js';
 import { getUser, saveUser } from './userstore.js';
@@ -1324,6 +1325,15 @@ app.get('/api/liquidation', async (req, res) => {
   const isOpen = marketPhase() === 'open';
   try {
     res.json(await swrDisk('liquidation', isOpen ? 5 * 60_000 : 30 * 60_000, () => buildLiquidationRisk(state, date), { force: req.query.force === '1' }));
+  } catch (e) {
+    res.status(502).json({ error: e.message });
+  }
+});
+
+// 美联储 FOMC 追踪（MacroMargin 公开数据：最新决议 / 鹰鸽指数 / 19位票委立场 / 讲话动态）
+app.get('/api/fed', async (req, res) => {
+  try {
+    res.json(await buildFedDashboard(req.query.force === '1'));
   } catch (e) {
     res.status(502).json({ error: e.message });
   }

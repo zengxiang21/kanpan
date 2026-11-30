@@ -80,11 +80,12 @@ function liquidityScore({ amountDeltaPct, buyYi, buyVs20dPct, ratio, tsy }) {
   return { total, level, parts };
 }
 
-export default function LiquidityPage({ tick }) {
+export default function LiquidityPage({ tick, onOpenPage }) {
   const [tab, setTab] = useState('overview'); // overview | margin | global
   const [margin, setMargin] = useState(null);
   const [liq, setLiq] = useState(null);
   const [tsy, setTsy] = useState(null);
+  const [fed, setFed] = useState(null);
   const [archive, setArchive] = useState(null);
 
   useEffect(() => {
@@ -92,6 +93,7 @@ export default function LiquidityPage({ tick }) {
       api('margin').then((d) => d && !d.error && setMargin(d)).catch(() => {});
       api('liquidation').then((d) => d && !d.error && setLiq(d)).catch(() => {});
       api('treasury?limit=120').then((d) => d && !d.error && setTsy(d)).catch(() => {});
+      api('fed').then((d) => d && !d.error && setFed(d)).catch(() => {});
       api('liquidity/archive').then((d) => d && !d.error && setArchive(d)).catch(() => {});
     };
     load();
@@ -236,6 +238,25 @@ export default function LiquidityPage({ tick }) {
 
       {tab === 'global' && (
         <>
+          {fed && (
+            <div className="panel" style={{ marginBottom: 10 }}>
+              <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 10, fontSize: 12.5 }}>
+                <b>🏛 美联储 FOMC</b>
+                <span>利率 <b>{fed.latestMeeting?.range || '—'}%</b>（{fed.latestMeeting?.actionZh} · {fed.latestMeeting?.tally}）</span>
+                <span>
+                  鹰鸽指数{' '}
+                  <b className={fed.hawkDove?.tone === 'hawk' ? 'up' : fed.hawkDove?.tone === 'dove' ? 'down' : ''}>
+                    {fed.hawkDove?.latest != null ? `${fed.hawkDove.latest > 0 ? '+' : ''}${fed.hawkDove.latest} ${fed.hawkDove.label}` : '—'}
+                  </b>
+                </span>
+                <span>票委中位 <b>{fed.dotSummary?.voterMedianText || '—'}</b>（年底 {fed.dotSummary?.voterMedianRange || '—'}%）</span>
+                <span style={{ flex: 1 }} />
+                <button type="button" className="mini active-mini" onClick={() => onOpenPage?.('fed')}>
+                  完整 FOMC 追踪 →
+                </button>
+              </div>
+            </div>
+          )}
           <div className="panel" style={{ marginBottom: 10 }}>
             <h3>🌍 全球流动性锚<span className="page-tag">美债 · 美元 · VIX · 汇率</span></h3>
             {!tsy ? <div className="empty">加载中…</div> : (
