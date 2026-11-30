@@ -168,7 +168,7 @@ export default function FedPage() {
             {dot?.voterMedianText || '—'}
           </div>
           <div className="note">
-            年底目标 <b>{dot?.voterMedianRange || '—'}%</b> · {dot?.voterCount || 12}票委 / {dot?.totalCount || 19}成员
+            年底目标 <b>{dot?.voterMedianRange || '—'}</b> · {dot?.voterCount || 12}票委 / {dot?.totalCount || 19}成员
           </div>
         </div>
       </div>
@@ -252,7 +252,7 @@ export default function FedPage() {
               >
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
                   <b className={b.bp > 0 ? 'up' : b.bp < 0 ? 'down' : ''} style={{ fontSize: 14 }}>
-                    {b.bpText} <small className="muted">({b.yearEnd}%)</small>
+                    {b.bpText} <small className="muted">({b.yearEnd})</small>
                   </b>
                   <span className="muted" style={{ fontSize: 11.5 }}>
                     {b.allCount}人 · <b>{b.voterCount}票</b>

@@ -340,7 +340,7 @@ export async function buildFedDashboard(force = false) {
         voter2027: !!o.votes?.['2027'],
         bp: typeof o.bp === 'number' ? o.bp : null,
         bpText: fmtBp(o.bp),
-        yearEnd: o.yearEnd || null,
+        yearEnd: typeof o.yearEnd === 'object' ? (o.yearEnd?.text || null) : (o.yearEnd || null),
         estimated: !!o.estimated,
         rank: typeof o.rank === 'number' ? o.rank : 99,
         stanceLabel: stanceTag?.label || '中性',

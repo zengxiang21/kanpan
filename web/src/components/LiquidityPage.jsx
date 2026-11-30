@@ -249,7 +249,7 @@ export default function LiquidityPage({ tick, onOpenPage }) {
                     {fed.hawkDove?.latest != null ? `${fed.hawkDove.latest > 0 ? '+' : ''}${fed.hawkDove.latest} ${fed.hawkDove.label}` : '—'}
                   </b>
                 </span>
-                <span>票委中位 <b>{fed.dotSummary?.voterMedianText || '—'}</b>（年底 {fed.dotSummary?.voterMedianRange || '—'}%）</span>
+                <span>票委中位 <b>{fed.dotSummary?.voterMedianText || '—'}</b>（年底 {fed.dotSummary?.voterMedianRange || '—'}）</span>
                 <span style={{ flex: 1 }} />
                 <button type="button" className="mini active-mini" onClick={() => onOpenPage?.('fed')}>
                   完整 FOMC 追踪 →
